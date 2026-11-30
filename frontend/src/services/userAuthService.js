@@ -10,21 +10,21 @@ export const userAuthService = {
   // Customer OTP Login: Step 2 & 3 Send Login OTP
   loginSendOtp: async (payload) => {
     // payload: { phone, email, deliveryMethod }
-    const response = await api.post('/auth/login/send-otp', payload);
+    const response = await api.post('/auth/login/send-otp', payload, { timeout: 30000 });
     return response.data;
   },
 
   // Customer OTP Login: Step 4 Verify Login OTP
   loginVerifyOtp: async (payload) => {
     // payload: { phone, email, otp }
-    const response = await api.post('/auth/login/verify-otp', payload);
+    const response = await api.post('/auth/login/verify-otp', payload, { timeout: 20000 });
     return response.data;
   },
 
   // 1. Send OTP
   sendOtp: async (payload) => {
     // payload: { email, phone, purpose }
-    const response = await api.post('/auth/send-otp', payload);
+    const response = await api.post('/auth/send-otp', payload, { timeout: 30000 });
     return response.data;
   },
 

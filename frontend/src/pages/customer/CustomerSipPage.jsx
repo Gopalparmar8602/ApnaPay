@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   TrendingUp,
@@ -131,15 +131,26 @@ export default function CustomerSipPage() {
   const [sortBy, setSortBy] = useState('returns'); // 'returns' | 'min' | 'size'
   const [fundDetailsModal, setFundDetailsModal] = useState(null);
 
-  // Start SIP Wizard state
-  // wizardStep: 'amount' | 'plan' | 'fund' | 'pan' | 'pin' | 'success'
+  // Start SIP Wizard state (persisted across refresh via sessionStorage)
+  const loadDraft = () => {
+    try {
+      const raw = sessionStorage.getItem('apnapay_sip_draft');
+      return raw ? JSON.parse(raw) : {};
+    } catch (_) {
+      return {};
+    }
+  };
+  const initialDraft = useMemo(() => loadDraft(), []);
+
+  // wizardStep: 'amount' | 'plan' | 'fund' | 'details' | 'pan' | 'pin' | 'success'
   const [wizardStep, setWizardStep] = useState('amount');
-  const [sipAmount, setSipAmount] = useState('100');
-  const [sipFrequency, setSipFrequency] = useState('monthly');
-  const [selectedPlanTier, setSelectedPlanTier] = useState('Aggressive Growth');
+  const [sipAmount, setSipAmount] = useState(initialDraft.sipAmount || '100');
+  const [sipFrequency, setSipFrequency] = useState(initialDraft.sipFrequency || 'monthly');
+  const [selectedPlanTier, setSelectedPlanTier] = useState(initialDraft.selectedPlanTier || 'Aggressive Growth');
   const [selectedFund, setSelectedFund] = useState(null);
-  const [sipDay, setSipDay] = useState(10);
+  const [sipDay, setSipDay] = useState(initialDraft.sipDay || 10);
   const [showDayModal, setShowDayModal] = useState(false);
+  const loadInFlightRef = useRef(false);
 
   // PAN & Full KYC Onboarding state
   const [panInput, setPanInput] = useState('');
@@ -175,13 +186,16 @@ export default function CustomerSipPage() {
   };
 
   const loadAllData = async () => {
+    if (loadInFlightRef.current) return;
+    loadInFlightRef.current = true;
     setLoading(true);
+    setLoadError('');
     try {
       const [prodRes, sipRes, walRes, bankRes, invAccRes, portRes, watchRes] = await Promise.allSettled([
         api.get('/sip/products'),
         api.get('/sip/my-sips'),
         walletService.getBalance(),
-        bankAccountService.getAccounts(),
+        bankAccountService.getLinkedAccounts(),
         api.get('/sip/investment-account'),
         api.get('/sip/portfolio'),
         api.get('/sip/watchlist')
@@ -194,14 +208,23 @@ export default function CustomerSipPage() {
         setWatchlistIds(watchRes.value.data.data);
       }
 
-      setLoadError('');
       if (prodRes.status === 'fulfilled') {
-        const list = prodRes.value?.data?.data || [];
+        const list = prodRes.value?.data?.data || prodRes.value?.data?.products || [];
         setFunds(list);
         if (list.length === 0) {
           setLoadError('No active mutual fund schemes are available right now.');
         } else {
-          setSelectedFund((prev) => prev || list.find((f) => f.product_name?.includes('HDFC Mid Cap')) || list[0]);
+          setSelectedFund((prev) => {
+            if (prev?.id) {
+              const refreshed = list.find((f) => f.id === prev.id);
+              if (refreshed) return refreshed;
+            }
+            if (initialDraft.selectedFundId) {
+              const restored = list.find((f) => f.id === initialDraft.selectedFundId);
+              if (restored) return restored;
+            }
+            return list.find((f) => f.product_name?.includes('HDFC Mid Cap')) || list[0];
+          });
         }
       } else {
         setLoadError(prodRes.reason?.response?.data?.message || 'Unable to load mutual fund schemes. Please retry.');
@@ -223,9 +246,22 @@ export default function CustomerSipPage() {
     } catch (_) {
       // handled per promise
     } finally {
+      loadInFlightRef.current = false;
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem('apnapay_sip_draft', JSON.stringify({
+        selectedFundId: selectedFund?.id || null,
+        selectedPlanTier,
+        sipAmount,
+        sipFrequency,
+        sipDay
+      }));
+    } catch (_) { }
+  }, [selectedFund, selectedPlanTier, sipAmount, sipFrequency, sipDay]);
 
   useEffect(() => {
     loadAllData();
@@ -272,11 +308,15 @@ export default function CustomerSipPage() {
     return matching.length > 0 ? matching : funds;
   }, [funds, selectedPlanTier]);
 
-  const activeFund = selectedFund || tierFunds[0] || funds[0] || null;
+  const activeFund = useMemo(() => {
+    if (selectedFund && funds.some((f) => f.id === selectedFund.id)) {
+      return selectedFund;
+    }
+    return selectedFund || tierFunds[0] || funds[0] || null;
+  }, [selectedFund, tierFunds, funds]);
 
   useEffect(() => {
-    if (tierFunds.length > 0 && (!selectedFund || !tierFunds.some((f) => f.id === activeFund.id))) {
-      // Prefer HDFC Mid Cap Fund for Aggressive Growth if present
+    if (tierFunds.length > 0 && !selectedFund) {
       const preferred = tierFunds.find((f) => f.product_name?.includes('HDFC Mid Cap')) || tierFunds[0];
       setSelectedFund(preferred);
     }
@@ -372,14 +412,18 @@ export default function CustomerSipPage() {
     if (submitting) return;
     setPinError('');
 
+    if (!activeFund || !activeFund.id) {
+      setPinError('No mutual fund scheme selected. Please go back and select a scheme.');
+      return;
+    }
     if (!/^\d{4}$|^\d{6}$/.test(pinInput)) {
       setPinError('Please enter your 4-digit or 6-digit UPI / Security PIN.');
       return;
     }
     const amt = Number(sipAmount);
-    const minInv = Number(selectedFund?.minimum_investment || 100);
+    const minInv = Number(activeFund?.minimum_investment || 100);
     if (!Number.isFinite(amt) || amt < minInv) {
-      setPinError(`Minimum SIP amount for ${selectedFund?.product_name} is ₹${minInv}.`);
+      setPinError(`Minimum SIP amount for ${activeFund?.product_name} is ₹${minInv}.`);
       return;
     }
 
@@ -428,6 +472,7 @@ export default function CustomerSipPage() {
         created_at: new Date().toLocaleString('en-IN')
       });
       setPinInput('');
+      try { sessionStorage.removeItem('apnapay_sip_draft'); } catch (_) { }
       setWizardStep('success');
       loadAllData();
     } catch (err) {
@@ -1472,7 +1517,14 @@ export default function CustomerSipPage() {
                   return (
                     <div
                       key={tier.id}
-                      onClick={() => setSelectedPlanTier(tier.id)}
+                      onClick={() => {
+                        setSelectedPlanTier(tier.id);
+                        const matching = funds.filter((f) => f.plan_tier === tier.id);
+                        if (matching.length > 0) {
+                          const preferred = matching.find((f) => f.product_name?.includes('HDFC Mid Cap')) || matching[0];
+                          setSelectedFund(preferred);
+                        }
+                      }}
                       style={{
                         background: selected ? 'rgba(168, 85, 247, 0.14)' : '#0B1222',
                         border: selected ? '1.5px solid #A855F7' : '1px solid rgba(255,255,255,0.08)',
@@ -1509,6 +1561,11 @@ export default function CustomerSipPage() {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
+                            if (funds.length === 0 && !loading) {
+                              loadAllData();
+                            } else if (!selectedFund && tierFunds.length > 0) {
+                              setSelectedFund(tierFunds[0]);
+                            }
                             setWizardStep('fund');
                           }}
                           style={{
@@ -1685,7 +1742,7 @@ export default function CustomerSipPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setFundDetailsModal(selectedFund)}
+                    onClick={() => setFundDetailsModal(activeFund)}
                     style={{
                       padding: '13px 18px',
                       borderRadius: '12px',

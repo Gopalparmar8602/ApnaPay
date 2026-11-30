@@ -777,12 +777,13 @@ exports.loginSendOtp = async (req, res) => {
         const expiresAt = new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000);
 
         // Store hashed OTP in otp_verifications table (purpose = 'CUSTOMER_LOGIN')
-        await db.execute(
+        const [insertResult] = await db.execute(
             `INSERT INTO otp_verifications
              (user_id, phone, email, otp_hash, purpose, expires_at, attempts)
              VALUES (?, ?, ?, ?, 'CUSTOMER_LOGIN', ?, 0)`,
             [user.id, cleanPhone, user.email, otpHash, expiresAt]
         );
+        const insertedOtpId = insertResult?.insertId;
 
         // Masked representations
         const maskedEmail = maskEmail(user.email);
@@ -792,25 +793,31 @@ exports.loginSendOtp = async (req, res) => {
         let activeDeliveryMethod = deliveryMethod;
         let deliveryMessage = '';
 
-        if (activeDeliveryMethod === 'sms' && smsService.isSmsConfigured()) {
-            const smsRes = await smsService.sendOtpSms({
-                phone: user.phone,
-                otp,
-                purpose: 'login'
-            });
-            if (smsRes.success) {
-                deliveryMessage = `Verification code sent via SMS to mobile ending in ${phoneInfo.last4}.`;
+        try {
+            if (activeDeliveryMethod === 'sms' && smsService.isSmsConfigured()) {
+                const smsRes = await smsService.sendOtpSms({
+                    phone: user.phone,
+                    otp,
+                    purpose: 'login'
+                });
+                if (smsRes.success) {
+                    deliveryMessage = `Verification code sent via SMS to mobile ending in ${phoneInfo.last4}.`;
+                } else {
+                    await sendOtpEmail(user.email, otp, 'login');
+                    activeDeliveryMethod = 'email';
+                    deliveryMessage = `Verification code sent to your registered email (${maskedEmail}).`;
+                }
             } else {
-                // Fallback to email
+                // High-speed Email dispatch
                 await sendOtpEmail(user.email, otp, 'login');
                 activeDeliveryMethod = 'email';
                 deliveryMessage = `Verification code sent to your registered email (${maskedEmail}).`;
             }
-        } else {
-            // High-speed Email dispatch
-            await sendOtpEmail(user.email, otp, 'login');
-            activeDeliveryMethod = 'email';
-            deliveryMessage = `Verification code sent to your registered email (${maskedEmail}).`;
+        } catch (deliveryErr) {
+            if (insertedOtpId) {
+                await db.execute(`DELETE FROM otp_verifications WHERE id = ?`, [insertedOtpId]).catch(() => {});
+            }
+            throw deliveryErr;
         }
 
         return res.status(200).json({

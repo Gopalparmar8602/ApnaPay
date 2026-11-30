@@ -6,6 +6,10 @@ const bankAccountService = {
     const res = await api.get('/bank-accounts');
     return res.data;
   },
+  getAccounts: async () => {
+    const res = await api.get('/bank-accounts');
+    return res.data;
+  },
 
   // 2. POST /bank-accounts/link - Initiate bank linking
   linkAccount: async ({ bankName, accountNumber, confirmAccountNumber, ifscCode, accountHolderName, isPrimary, deliveryMethod = 'sms' }) => {

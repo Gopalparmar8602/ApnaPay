@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { useNavigate, useLocation } from 'react-router-dom';
 import DashboardLayout from '../../components/layout/DashboardLayout';
 import {
@@ -923,13 +924,38 @@ const CustomerLandPage = () => {
       {/* ======================================================== */}
       {/* ORDER CREATION PURCHASE MODAL                           */}
       {/* ======================================================== */}
-      {selectedProject && (
-        <div className="modal-overlay" onClick={() => setSelectedProject(null)}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
+      {selectedProject && createPortal(
+        <div
+          className="modal-overlay"
+          onClick={() => setSelectedProject(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 9999,
+            background: 'rgba(3, 10, 22, 0.92)',
+            backdropFilter: 'blur(12px)',
+            WebkitBackdropFilter: 'blur(12px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px'
+          }}
+        >
+          <div
+            className="modal-content"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: '500px',
+              maxHeight: '92vh',
+              overflowY: 'auto',
+              margin: 0
+            }}
+          >
+            <div className="modal-header" style={{ padding: '12px 18px' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <LayersIcon size={18} style={{ color: '#00A8FF' }} />
-                <h3 style={{ fontSize: '16px', fontWeight: '700', color: '#FFFFFF', margin: 0 }}>
+                <LayersIcon size={17} style={{ color: '#00A8FF' }} />
+                <h3 style={{ fontSize: '15px', fontWeight: '700', color: '#FFFFFF', margin: 0 }}>
                   Order Digital Land Parcel
                 </h3>
               </div>
@@ -1070,22 +1096,22 @@ const CustomerLandPage = () => {
               </form>
             ) : (
               <div>
-                <div className="modal-body">
+                <div className="modal-body" style={{ padding: '14px 18px' }}>
                   {orderError && (
-                    <div className="auth-alert error" style={{ marginBottom: '14px' }}>
-                      <AlertCircleIcon size={16} />
+                    <div className="auth-alert error" style={{ marginBottom: '10px', padding: '8px 12px' }}>
+                      <AlertCircleIcon size={15} />
                       <span>{orderError}</span>
                     </div>
                   )}
 
                   {/* Project Details Section */}
-                  <div style={{ background: '#071426', border: '1px solid #17385D', borderRadius: '10px', padding: '14px', marginBottom: '14px' }}>
+                  <div style={{ background: '#071426', border: '1px solid #17385D', borderRadius: '10px', padding: '10px 12px', marginBottom: '10px' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
                       <div>
-                        <div style={{ fontSize: '15.5px', fontWeight: '800', color: '#FFFFFF' }}>
+                        <div style={{ fontSize: '14.5px', fontWeight: '800', color: '#FFFFFF' }}>
                           {selectedProject.projectName}
                         </div>
-                        <div style={{ fontSize: '12px', color: '#A9BDD7', marginTop: '2px' }}>
+                        <div style={{ fontSize: '11.5px', color: '#A9BDD7', marginTop: '1px' }}>
                           {selectedProject.location}
                         </div>
                       </div>
@@ -1094,11 +1120,11 @@ const CustomerLandPage = () => {
                       </span>
                     </div>
                     {selectedProject.description && (
-                      <p style={{ fontSize: '12px', color: '#A9BDD7', margin: '8px 0', lineHeight: '1.45' }}>
+                      <p style={{ fontSize: '11.5px', color: '#A9BDD7', margin: '6px 0', lineHeight: '1.35' }}>
                         {selectedProject.description}
                       </p>
                     )}
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '8px', marginTop: '10px', paddingTop: '10px', borderTop: '1px solid #17385D' }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '8px', marginTop: '8px', paddingTop: '8px', borderTop: '1px solid #17385D' }}>
                       <div>
                         <div style={{ fontSize: '10.5px', color: '#6B87A8' }}>Price / {selectedProject.unitName}</div>
                         <div style={{ fontSize: '13.5px', fontWeight: '800', color: '#10B981' }}>{formatINR(selectedProject.pricePerUnit)}</div>
@@ -1162,14 +1188,14 @@ const CustomerLandPage = () => {
                   </div>
 
                   {/* Calculated Summary */}
-                  <div style={{ background: '#071426', border: '1px solid #17385D', borderRadius: '8px', padding: '12px 14px', margin: '12px 0', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <div style={{ background: '#071426', border: '1px solid #17385D', borderRadius: '8px', padding: '10px 12px', margin: '8px 0', display: 'flex', flexDirection: 'column', gap: '4px' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ color: '#A9BDD7', fontSize: '13px' }}>Estimated Total Investment:</span>
-                      <span style={{ color: '#10B981', fontSize: '18px', fontWeight: '800' }}>
+                      <span style={{ color: '#A9BDD7', fontSize: '12.5px' }}>Estimated Total Investment:</span>
+                      <span style={{ color: '#10B981', fontSize: '16.5px', fontWeight: '800' }}>
                         {formatINR((parseFloat(orderUnits) || 0) * (selectedProject.pricePerUnit || 0))}
                       </span>
                     </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11.5px', color: '#6B87A8' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: '#6B87A8' }}>
                       <span>Remaining Availability (after approval):</span>
                       <span style={{ color: '#A9BDD7', fontWeight: '600' }}>
                         {Math.max(0, Number(((selectedProject.availableUnits || 0) - (parseFloat(orderUnits) || 0)).toFixed(2)))} {selectedProject.unitName}
@@ -1227,7 +1253,8 @@ const CustomerLandPage = () => {
               </div>
             )}
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* ======================================================== */}

@@ -123,6 +123,8 @@ router.get("/reports", adminOps.getReports);
 
 // Module 16: Notifications
 router.get("/notifications", adminOps.getNotifications);
+router.patch("/notifications/read-all", adminOps.markAllNotificationsRead);
+router.patch("/notifications/:id/read", adminOps.markNotificationRead);
 router.post("/notifications/broadcast", adminOps.sendNotification);
 
 // Module 17: Settings

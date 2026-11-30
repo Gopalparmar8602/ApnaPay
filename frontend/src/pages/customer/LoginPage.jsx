@@ -246,7 +246,7 @@ const LoginPage = () => {
 
       setOtpSent(true);
       startCooldownTimer(res.data?.resendCooldown || DEFAULT_COOLDOWN_SECONDS);
-      setSuccessMessage(res.message || 'OTP sent successfully. Please check your registered email.');
+      setSuccessMessage(`${res.message || 'OTP sent successfully.'} Please check Inbox, Updates, or Spam.`);
 
       // Focus the OTP input field
       setTimeout(() => {
@@ -255,7 +255,13 @@ const LoginPage = () => {
         }
       }, 100);
     } catch (err) {
-      const msg = err.response?.data?.message || err.message || 'Unable to send OTP. Please try again.';
+      if (err.response?.status === 429 && err.response?.data?.cooldownRemaining) {
+        startCooldownTimer(err.response.data.cooldownRemaining);
+      }
+      const isTimeout = err.code === 'ECONNABORTED' || String(err.message || '').toLowerCase().includes('timeout');
+      const msg = isTimeout
+        ? 'Request timed out while sending OTP. Please check your connection and try again.'
+        : (err.response?.data?.message || err.message || 'Unable to send OTP. Please try again.');
       setGlobalError(msg);
     } finally {
       setIsSendingOtp(false);

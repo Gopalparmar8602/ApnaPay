@@ -202,7 +202,7 @@ exports.getAdminUsers = async (req, res) => {
       if (rows && rows.length > 0) {
         return res.status(200).json({ success: true, count: rows.length, admins: rows });
       }
-    } catch (e) {}
+    } catch (e) { }
 
     return res.status(200).json({ success: true, count: memoryStore.admins.length, admins: memoryStore.admins });
   } catch (error) {
@@ -232,7 +232,7 @@ exports.createAdminUser = async (req, res) => {
       await db.execute("INSERT INTO admin_users (name, email, password_hash, role_name, status) VALUES (?, ?, ?, ?, 'active')",
         [newAdmin.name, newAdmin.email, newAdmin.password_hash, newAdmin.role_name]
       );
-    } catch (e) {}
+    } catch (e) { }
 
     await logAudit("CREATE_ADMIN", "admin_users", newAdmin.id, req, { email: newAdmin.email, role: newAdmin.role_name });
     return res.status(201).json({ success: true, message: "New admin created successfully", admin: newAdmin });
@@ -251,7 +251,7 @@ exports.deleteAdminUser = async (req, res) => {
     memoryStore.admins = memoryStore.admins.filter(a => a.id !== Number(id));
     try {
       await db.execute("DELETE FROM admin_users WHERE id = ?", [id]);
-    } catch (e) {}
+    } catch (e) { }
 
     await logAudit("DELETE_ADMIN", "admin_users", id, req);
     return res.status(200).json({ success: true, message: "Admin account removed" });
@@ -281,7 +281,7 @@ exports.getKycQueue = async (req, res) => {
       if (rows && rows.length > 0) {
         return res.status(200).json({ success: true, count: rows.length, records: rows });
       }
-    } catch (e) {}
+    } catch (e) { }
 
     return res.status(200).json({ success: true, count: memoryStore.kycQueue.length, records: memoryStore.kycQueue });
   } catch (error) {
@@ -310,7 +310,7 @@ exports.reviewKyc = async (req, res) => {
         "UPDATE kyc_records SET verification_status = ?, rejection_reason = ?, verified_at = " + (status === "verified" ? "NOW()" : "NULL") + " WHERE id = ?",
         [status, remarks || null, id]
       );
-    } catch (e) {}
+    } catch (e) { }
 
     await logAudit(status === "verified" ? "APPROVE_KYC" : "REJECT_KYC", "kyc_records", id, req, { remarks });
     return res.status(200).json({ success: true, message: `KYC record #${id} has been marked as ${status}` });
@@ -334,7 +334,7 @@ exports.getWallets = async (req, res) => {
       if (rows && rows.length > 0) {
         return res.status(200).json({ success: true, count: rows.length, wallets: rows });
       }
-    } catch (e) {}
+    } catch (e) { }
 
     return res.status(200).json({ success: true, count: memoryStore.wallets.length, wallets: memoryStore.wallets });
   } catch (error) {
@@ -376,7 +376,7 @@ exports.adjustWalletBalance = async (req, res) => {
           wallet: { wallet_id, available_balance: newBal }
         });
       }
-    } catch (e) {}
+    } catch (e) { }
 
     const wallet = memoryStore.wallets.find(w => w.id === Number(wallet_id));
     if (!wallet) {
@@ -443,7 +443,7 @@ exports.getAllTransactions = async (req, res) => {
       if (rows && rows.length > 0) {
         return res.status(200).json({ success: true, count: rows.length, transactions: rows });
       }
-    } catch (e) {}
+    } catch (e) { }
 
     try {
       let sql = `
@@ -471,7 +471,7 @@ exports.getAllTransactions = async (req, res) => {
       if (rows && rows.length > 0) {
         return res.status(200).json({ success: true, count: rows.length, transactions: rows });
       }
-    } catch (e) {}
+    } catch (e) { }
 
     let list = [...memoryStore.transactions];
     if (status && status !== "all") {
@@ -580,7 +580,7 @@ exports.getQrOverview = async (req, res) => {
           try {
             const payUrl = `${clientUrl}/pay/${q.qr_reference || q.public_id || q.id}`;
             qrImage = await QRCode.toDataURL(payUrl, { margin: 1, width: 200 });
-          } catch (_) {}
+          } catch (_) { }
           return {
             ...q,
             fixed_amount: q.fixed_amount !== null ? Number(q.fixed_amount) : null,
@@ -836,7 +836,7 @@ exports.resolveDispute = async (req, res) => {
       await db.execute("UPDATE disputes SET status = ?, resolution_notes = ?, resolved_at = CURRENT_TIMESTAMP WHERE id = ?",
         [newStatus, resolution_notes || "Resolved by Admin", id]
       );
-    } catch (e) {}
+    } catch (e) { }
 
     await logAudit(newStatus === "resolved" ? "RESOLVE_DISPUTE" : "REJECT_DISPUTE", "disputes", id, req, { resolution_notes });
     return res.status(200).json({ success: true, message: `Dispute #${id} marked as ${newStatus}` });
@@ -1107,7 +1107,7 @@ exports.getRechargeOverview = async (req, res) => {
         let parsedBenefits = {};
         try {
           parsedBenefits = typeof p.benefits === "string" ? JSON.parse(p.benefits) : (p.benefits || {});
-        } catch (_) {}
+        } catch (_) { }
 
         return {
           id: p.id,
@@ -1287,7 +1287,7 @@ exports.getBillPayments = async (req, res) => {
       if (rows && rows.length > 0) {
         return res.status(200).json({ success: true, count: rows.length, bills: rows });
       }
-    } catch (e) {}
+    } catch (e) { }
 
     return res.status(200).json({ success: true, count: memoryStore.bills.length, bills: memoryStore.bills });
   } catch (error) {
@@ -1301,13 +1301,77 @@ exports.getBillPayments = async (req, res) => {
 exports.getLandData = async (req, res) => {
   try {
     try {
-      const [projects] = await db.execute("SELECT * FROM land_projects ORDER BY id ASC");
-      const [holdings] = await db.execute("SELECT lh.*, u.full_name, u.email, u.phone FROM land_holdings lh JOIN users u ON lh.user_id = u.id");
-      const [orders] = await db.execute("SELECT * FROM land_orders ORDER BY id DESC LIMIT 50");
-      if (projects.length > 0) {
-        return res.status(200).json({ success: true, projects, holdings, orders });
+      const [rawProjects] = await db.execute("SELECT * FROM land_projects ORDER BY id ASC");
+      const [rawHoldings] = await db.execute(
+        `SELECT lh.*, u.full_name, u.email, u.phone,
+                lp.project_name, lp.location, lp.unit_name, lp.price_per_unit
+         FROM land_holdings lh
+         JOIN users u ON lh.user_id = u.id
+         LEFT JOIN land_projects lp ON lh.project_id = lp.id
+         ORDER BY lh.id DESC`
+      );
+      const [rawOrders] = await db.execute(
+        `SELECT lo.*, u.full_name AS user_name, u.email AS user_email, u.phone AS user_phone,
+                lp.project_name, lp.location, lp.unit_name
+         FROM land_orders lo
+         LEFT JOIN users u ON lo.user_id = u.id
+         LEFT JOIN land_projects lp ON lo.project_id = lp.id
+         ORDER BY lo.id DESC LIMIT 100`
+      );
+
+      if (rawProjects.length > 0 || rawOrders.length > 0 || rawHoldings.length > 0) {
+        const projects = rawProjects.map((p) => {
+          const totalUnits = Number(p.total_units || 0);
+          const availableUnits = Number(p.available_units || 0);
+          const plotsSold = Math.max(0, totalUnits - availableUnits);
+          const rate = Number(p.price_per_unit || 0);
+          const totalArea = Number(p.total_area || totalUnits || 0);
+          return {
+            ...p,
+            title: p.project_name || p.title || `Project #${p.id}`,
+            zone: p.unit_name ? `${String(p.unit_name).toUpperCase()} Parcel` : "Digital Land",
+            plot_size_sqft: totalArea,
+            price_per_sqft: rate,
+            total_price: totalUnits * rate,
+            total_plots: totalUnits,
+            plots_sold: plotsSold,
+            available_units: availableUnits,
+            status: String(p.status || "active").toUpperCase()
+          };
+        });
+
+        const holdings = rawHoldings.map((h) => ({
+          ...h,
+          project_title: h.project_name || `Project #${h.project_id}`,
+          plot_number: `${Number(h.units_owned || 0).toLocaleString("en-IN")} ${h.unit_name || "units"}`,
+          deed_certificate: `DEED-${h.project_id}-${h.id}`,
+          invested_amount: Number(h.total_invested || 0)
+        }));
+
+        const orders = rawOrders.map((o) => ({
+          ...o,
+          user_name: o.user_name || `User #${o.user_id}`,
+          project_name: o.project_name || `Project #${o.project_id}`,
+          plot_number: `${Number(o.units || 0).toLocaleString("en-IN")} ${o.unit_name || "units"} • ${o.project_name || "Land"}`,
+          order_type: "BUY",
+          amount: Number(o.total_amount || 0),
+          status: String(o.status || "pending").toLowerCase()
+        }));
+
+        const summary = {
+          totalOrders: orders.length,
+          pendingOrders: orders.filter((o) => o.status === "pending").length,
+          approvedOrders: orders.filter((o) => o.status === "approved").length,
+          rejectedOrders: orders.filter((o) => o.status === "rejected").length,
+          totalUnitsOrdered: orders.reduce((acc, o) => acc + Number(o.units || 0), 0),
+          totalVolume: orders
+            .filter((o) => o.status !== "rejected")
+            .reduce((acc, o) => acc + Number(o.amount || 0), 0)
+        };
+
+        return res.status(200).json({ success: true, projects, holdings, orders, summary });
       }
-    } catch (e) {}
+    } catch (e) { }
 
     return res.status(200).json({
       success: true,
@@ -1329,6 +1393,8 @@ exports.createLandPlot = async (req, res) => {
 
     const size = Number(plot_size_sqft);
     const rate = Number(price_per_sqft);
+    const plotsCount = Math.max(1, Number(total_plots) || 1);
+    const totalSqftUnits = size * plotsCount;
     const newPlot = {
       id: memoryStore.landProjects.length + 1,
       title: title.trim(),
@@ -1336,9 +1402,9 @@ exports.createLandPlot = async (req, res) => {
       zone: zone || "Zone A - Commercial",
       plot_size_sqft: size,
       price_per_sqft: rate,
-      total_price: size * rate,
+      total_price: totalSqftUnits * rate,
       status: "AVAILABLE",
-      total_plots: Number(total_plots) || 20,
+      total_plots: totalSqftUnits,
       plots_sold: 0
     };
 
@@ -1348,9 +1414,9 @@ exports.createLandPlot = async (req, res) => {
       await db.execute(
         `INSERT INTO land_projects (project_name, description, location, total_area, total_units, available_units, unit_name, price_per_unit, status)
          VALUES (?, ?, ?, ?, ?, ?, 'sqft', ?, 'active')`,
-        [title.trim(), `Digital real estate in ${location.trim()}`, location.trim(), size, total_plots || 20, total_plots || 20, rate]
+        [title.trim(), `Digital real estate in ${location.trim()}`, location.trim(), totalSqftUnits, totalSqftUnits, totalSqftUnits, rate]
       );
-    } catch (e) {}
+    } catch (e) { }
 
     await logAudit("CREATE_LAND_LISTING", "land_projects", newPlot.id, req, { title, total_price: newPlot.total_price });
 
@@ -1374,7 +1440,7 @@ exports.getCommissionRules = async (req, res) => {
       if (rules && rules.length > 0) {
         return res.status(200).json({ success: true, count: rules.length, rules });
       }
-    } catch (e) {}
+    } catch (e) { }
 
     return res.status(200).json({ success: true, count: memoryStore.commissionRules.length, rules: memoryStore.commissionRules });
   } catch (error) {
@@ -1397,7 +1463,7 @@ exports.updateCommissionRule = async (req, res) => {
       await db.execute("UPDATE commission_rules SET commission_value = COALESCE(?, commission_value), status = COALESCE(?, status) WHERE id = ?",
         [commission_value, status, id]
       );
-    } catch (e) {}
+    } catch (e) { }
 
     await logAudit("UPDATE_COMMISSION_RULE", "commission_rules", id, req, { commission_value, status });
     return res.status(200).json({ success: true, message: "Commission rule updated", rule });
@@ -1421,7 +1487,7 @@ exports.getReports = async (req, res) => {
       if (dailyStats && dailyStats.length > 0) {
         return res.status(200).json({ success: true, daily_stats: dailyStats });
       }
-    } catch (e) {}
+    } catch (e) { }
 
     const sampleDaily = [
       { report_date: "2026-11-18", total_transactions: 1420, daily_volume: 384500.00 },
@@ -1454,13 +1520,50 @@ exports.getReports = async (req, res) => {
 exports.getNotifications = async (req, res) => {
   try {
     try {
-      const [rows] = await db.execute("SELECT * FROM notifications ORDER BY id DESC LIMIT 50");
+      const [rows] = await db.execute(
+        `SELECT n.*, u.full_name AS user_name, u.email AS user_email
+         FROM notifications n
+         LEFT JOIN users u ON n.user_id = u.id
+         ORDER BY n.id DESC LIMIT 50`
+      );
+      const [unreadRows] = await db.execute(
+        `SELECT COUNT(*) AS unreadCount FROM notifications WHERE is_read = 0`
+      );
+      const unreadCount = Number(unreadRows?.[0]?.unreadCount || 0);
       if (rows && rows.length > 0) {
-        return res.status(200).json({ success: true, count: rows.length, notifications: rows });
+        return res.status(200).json({ success: true, count: rows.length, unreadCount, notifications: rows });
       }
-    } catch (e) {}
+    } catch (e) { }
 
-    return res.status(200).json({ success: true, count: memoryStore.notifications.length, notifications: memoryStore.notifications });
+    const unreadCount = (memoryStore.notifications || []).filter((n) => !n.is_read).length;
+    return res.status(200).json({ success: true, count: memoryStore.notifications.length, unreadCount, notifications: memoryStore.notifications });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+exports.markNotificationRead = async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!id) return res.status(400).json({ success: false, message: "Valid notification ID is required" });
+    try {
+      await db.execute("UPDATE notifications SET is_read = 1 WHERE id = ?", [id]);
+    } catch (e) { }
+    const item = (memoryStore.notifications || []).find((n) => n.id === id);
+    if (item) item.is_read = 1;
+    return res.status(200).json({ success: true, message: "Notification marked as read" });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+exports.markAllNotificationsRead = async (req, res) => {
+  try {
+    try {
+      await db.execute("UPDATE notifications SET is_read = 1 WHERE is_read = 0");
+    } catch (e) { }
+    (memoryStore.notifications || []).forEach((n) => { n.is_read = 1; });
+    return res.status(200).json({ success: true, message: "All notifications marked as read" });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -1487,7 +1590,7 @@ exports.sendNotification = async (req, res) => {
       await db.execute("INSERT INTO notifications (user_id, title, message, notification_type) VALUES (?, ?, ?, ?)",
         [newNotification.user_id, newNotification.title, newNotification.message, newNotification.notification_type]
       );
-    } catch (e) {}
+    } catch (e) { }
 
     await logAudit("SEND_NOTIFICATION", "notifications", newNotification.id, req, { title, target: user_id || "ALL" });
     return res.status(201).json({ success: true, message: "Notification broadcast sent successfully", notification: newNotification });
@@ -1506,8 +1609,8 @@ exports.getSettings = async (req, res) => {
       if (settings && settings.length > 0) {
         return res.status(200).json({ success: true, count: settings.length, settings });
       }
-      
-    } catch (e) {}
+
+    } catch (e) { }
 
     return res.status(200).json({ success: true, count: memoryStore.settings.length, settings: memoryStore.settings });
   } catch (error) {
@@ -1527,7 +1630,7 @@ exports.updateSetting = async (req, res) => {
 
     try {
       await db.execute("UPDATE app_settings SET setting_value = ? WHERE setting_key = ?", [value, key]);
-    } catch (e) {}
+    } catch (e) { }
 
     await logAudit("UPDATE_SETTING", "app_settings", null, req, { key, value });
     return res.status(200).json({ success: true, message: `Setting '${key}' updated to '${value}'` });
@@ -1546,7 +1649,7 @@ exports.getAuditLogs = async (req, res) => {
       if (logs && logs.length > 0) {
         return res.status(200).json({ success: true, count: logs.length, logs });
       }
-    } catch (e) {}
+    } catch (e) { }
 
     return res.status(200).json({ success: true, count: memoryStore.auditLogs.length, logs: memoryStore.auditLogs });
   } catch (error) {

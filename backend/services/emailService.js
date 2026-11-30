@@ -20,13 +20,14 @@ const createTransporterInstance = (isPooled = true) => {
         host: isGmail ? 'smtp.gmail.com' : rawHost,
         port,
         secure,
+        family: 4,
         auth: {
             user,
             pass
         },
-        connectionTimeout: 5000,
-        greetingTimeout: 5000,
-        socketTimeout: 8000,
+        connectionTimeout: 4000,
+        greetingTimeout: 4000,
+        socketTimeout: 6000,
         tls: {
             rejectUnauthorized: false,
             minVersion: 'TLSv1.2'
@@ -222,7 +223,7 @@ const sendOtpEmail = async (email, otp, purpose = 'email_verification') => {
     };
 
     try {
-        const transporter = getTransporter();
+        const transporter = createTransporterInstance(false);
         const info = await transporter.sendMail(mailOptions);
         console.log(`[EmailService] OTP [${otp}] successfully dispatched to ${email} (MessageId: ${info.messageId})`);
         return {
@@ -230,11 +231,10 @@ const sendOtpEmail = async (email, otp, purpose = 'email_verification') => {
             messageId: info.messageId
         };
     } catch (err) {
-        console.warn(`[EmailService] Pooled sendMail failed (${err.message}). Retrying with fresh transporter...`);
-        pooledTransporter = null;
+        console.warn(`[EmailService] Primary sendMail failed (${err.message}). Retrying once...`);
         try {
-            const freshTransporter = createTransporterInstance(false);
-            const retryInfo = await freshTransporter.sendMail(mailOptions);
+            const retryTransporter = createTransporterInstance(false);
+            const retryInfo = await retryTransporter.sendMail(mailOptions);
             console.log(`[EmailService] OTP [${otp}] successfully dispatched on retry to ${email} (MessageId: ${retryInfo.messageId})`);
             return {
                 success: true,

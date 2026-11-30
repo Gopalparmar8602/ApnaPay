@@ -193,41 +193,6 @@ export default function AdminPanel() {
           {/* 15. Digital Land / Digital Gold */}
           {(active === "Digital Land" || active === "Digital Gold") && (
             <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-              <div style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                padding: "14px 20px",
-                background: "linear-gradient(135deg, rgba(8, 123, 255, 0.15) 0%, rgba(0, 213, 255, 0.08) 100%)",
-                border: "1px solid rgba(0, 213, 255, 0.25)",
-                borderRadius: "12px",
-                flexWrap: "wrap",
-                gap: "10px"
-              }}>
-                <div>
-                  <div style={{ fontWeight: "700", color: "#FFFFFF", fontSize: "14px" }}>
-                    Digital Land Order Approvals & Verification Console
-                  </div>
-                  <div style={{ color: "#8BA2C1", fontSize: "12px", marginTop: "3px" }}>
-                    Review customer plot purchases, approve deed transfers, or inspect survey numbers
-                  </div>
-                </div>
-                <a
-                  href="/admin/land"
-                  style={{
-                    padding: "8px 16px",
-                    background: "linear-gradient(135deg, #087BFF, #00D5FF)",
-                    borderRadius: "8px",
-                    color: "#FFFFFF",
-                    fontWeight: "600",
-                    fontSize: "12.5px",
-                    textDecoration: "none",
-                    boxShadow: "0 4px 14px rgba(0, 168, 255, 0.35)"
-                  }}
-                >
-                  Open Order Approvals Console →
-                </a>
-              </div>
               <DigitalLandManagement />
             </div>
           )}

@@ -232,7 +232,7 @@ async function ensureSipSchema() {
                     await db.execute(`ALTER TABLE user_investment_accounts ADD COLUMN ${colName} ${colDef}`);
                 }
             }
-        } catch (_) {}
+        } catch (_) { }
 
         // Populate sandbox NAV, expense_ratio, plan_option, supported_frequencies on sip_products
         await db.execute(`
@@ -271,7 +271,7 @@ async function ensureSipSchema() {
                     await db.execute(`ALTER TABLE investment_orders ADD COLUMN ${colName} ${colDef}`);
                 }
             }
-        } catch (_) {}
+        } catch (_) { }
 
         // Watchlist, Webhook Events & Audit Logs
         await db.execute(`
@@ -434,6 +434,7 @@ exports.getProducts = async (req, res) => {
              ORDER BY is_in_focus DESC, return_5y DESC, id ASC`
         );
 
+        res.set('Cache-Control', 'no-store');
         return res.json({
             success: true,
             provider: mfProvider.getIntegrationHealth(),
@@ -577,7 +578,7 @@ exports.setupInvestmentAccount = async (req, res) => {
             `INSERT INTO mf_audit_logs (user_id, entity_type, entity_id, action, details)
              VALUES (?, 'kyc', ?, 'KYC_UPDATED', ?)`,
             [userId, String(userId), `MF KYC status set to ${kycStatus}`]
-        ).catch(() => {});
+        ).catch(() => { });
 
         if (kycStatus === "VERIFIED") {
             NotificationService.notify({
@@ -586,7 +587,7 @@ exports.setupInvestmentAccount = async (req, res) => {
                 message: "Your PAN & Mutual Fund investor onboarding is verified (Sandbox Mode).",
                 category: "wealth",
                 type: "success"
-            }).catch(() => {});
+            }).catch(() => { });
         }
 
         return res.status(201).json({
@@ -923,7 +924,7 @@ exports.createSIP = async (req, res) => {
             `INSERT INTO mf_audit_logs (user_id, entity_type, entity_id, action, details)
              VALUES (?, 'sip_plan', ?, 'SIP_CREATED', ?)`,
             [userId, String(planId), `${frequency} SIP of ₹${amount} in ${products[0].product_name}`]
-        ).catch(() => {});
+        ).catch(() => { });
 
         await connection.commit();
 
@@ -933,7 +934,7 @@ exports.createSIP = async (req, res) => {
             message: `${frequency.toUpperCase()} SIP of ₹${amount} started in ${products[0].product_name} (Sandbox).`,
             category: "wealth",
             type: "success"
-        }).catch(() => {});
+        }).catch(() => { });
 
         return res.status(201).json({
             success: true,
@@ -1004,6 +1005,7 @@ exports.getUserSIPs = async (req, res) => {
             [userId]
         );
 
+        res.set('Cache-Control', 'no-store');
         return res.json({
             success: true,
             count: plans.length,
@@ -1319,7 +1321,7 @@ exports.cancelSIP = async (req, res) => {
             `INSERT INTO mf_audit_logs (user_id, entity_type, entity_id, action, details)
              VALUES (?, 'sip_plan', ?, 'SIP_CREATED', ?)`,
             [userId, String(planId), `${frequency} SIP of ₹${amount} in ${products[0].product_name}`]
-        ).catch(() => {});
+        ).catch(() => { });
 
         await connection.commit();
 
@@ -1329,7 +1331,7 @@ exports.cancelSIP = async (req, res) => {
             message: `${frequency.toUpperCase()} SIP of ₹${amount} started in ${products[0].product_name} (Sandbox).`,
             category: "wealth",
             type: "success"
-        }).catch(() => {});
+        }).catch(() => { });
 
         return res.status(201).json({
             success: true,
@@ -1676,7 +1678,7 @@ exports.createOneTimeInvestment = async (req, res) => {
             `INSERT INTO mf_audit_logs (user_id, entity_type, entity_id, action, details)
              VALUES (?, 'lumpsum', ?, 'ONE_TIME_ALLOTTED', ?)`,
             [userId, String(result.insertId), `One-time ₹${investmentAmount} in ${products[0].product_name}`]
-        ).catch(() => {});
+        ).catch(() => { });
 
         await connection.commit();
 
@@ -1686,7 +1688,7 @@ exports.createOneTimeInvestment = async (req, res) => {
             message: `${sandboxOrder.allottedUnits} units allotted in ${products[0].product_name} @ NAV ₹${sandboxOrder.applicableNav}.`,
             category: "wealth",
             type: "success"
-        }).catch(() => {});
+        }).catch(() => { });
 
         return res.status(201).json({
             success: true,

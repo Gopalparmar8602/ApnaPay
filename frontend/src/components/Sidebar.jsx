@@ -57,16 +57,6 @@ const menuGroups = [
     ]
   },
   {
-    group: "LOAN MANAGEMENT",
-    items: [
-      { name: "Loan Dashboard", icon: Landmark, badge: "LOAN", badgeColor: "cyan" },
-      { name: "Loan Applications", icon: FileText, badge: "APP", badgeColor: "orange" },
-      { name: "Loan Products", icon: Layers, badge: "PROD", badgeColor: "blue" },
-      { name: "EMI & Repayments", icon: Calculator, badge: "EMI", badgeColor: "green" },
-      { name: "Lender Partners", icon: Building2, badge: "NBFC", badgeColor: "blue" }
-    ]
-  },
-  {
     group: "CREDIT SCORE MANAGEMENT",
     items: [
       { name: "Credit Dashboard", icon: Gauge, badge: "CIBIL", badgeColor: "cyan" },
@@ -152,18 +142,6 @@ export default function Sidebar({ active, setActive, mobileOpen, setMobileOpen }
             </div>
           </div>
         </div>
-
-        {/* Mobile Close Button */}
-        {setMobileOpen && (
-          <button
-            type="button"
-            onClick={() => setMobileOpen(false)}
-            className="mobile-close-btn"
-            aria-label="Close Sidebar"
-          >
-            <X size={18} />
-          </button>
-        )}
       </div>
 
       {/* 2. Middle Navigation (Independent Scroll with Preserved Separation) */}

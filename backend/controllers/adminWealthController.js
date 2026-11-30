@@ -924,8 +924,66 @@ exports.getWealthDashboard = async (req, res) => {
 // ============================================================================
 exports.getMutualFunds = async (req, res) => {
   try {
-    let funds = [...memoryStore.mutualFunds];
     const { category, risk, status, search } = req.query;
+
+    try {
+      const [dbRows] = await db.execute(
+        `SELECT sp.*,
+                COALESCE((SELECT COUNT(*) FROM sip_plans s WHERE s.product_id = sp.id), 0) AS investor_count,
+                COALESCE((SELECT SUM(s.installment_amount) FROM sip_plans s WHERE s.product_id = sp.id), 0) AS sip_aum
+         FROM sip_products sp
+         ORDER BY sp.is_in_focus DESC, sp.id ASC`
+      );
+
+      if (dbRows && dbRows.length > 0) {
+        let funds = dbRows.map((f) => ({
+          ...f,
+          amc_name: f.provider_name || f.amc_code || "AMC",
+          fund_code: f.amc_code ? `${f.amc_code}-${f.id}` : `MF-${f.id}`,
+          aum: Number(f.fund_size_cr || 0) * 10000000 || Number(f.sip_aum || 0),
+          investor_count: Number(f.investor_count || 0)
+        }));
+
+        const totalSchemes = funds.length;
+        const activeSchemes = funds.filter((f) => String(f.status || "").toLowerCase() === "active").length;
+        const totalInvestors = funds.reduce((acc, f) => acc + (f.investor_count || 0), 0);
+        const totalAum = funds.reduce((acc, f) => acc + Number(f.aum || 0), 0);
+
+        if (category && category !== "All") {
+          funds = funds.filter((f) => String(f.category || "").toLowerCase().includes(category.toLowerCase()));
+        }
+        if (risk && risk !== "All") {
+          funds = funds.filter((f) => String(f.risk_level || "").toLowerCase().includes(risk.toLowerCase()));
+        }
+        if (status && status !== "All") {
+          funds = funds.filter((f) => String(f.status || "").toLowerCase() === status.toLowerCase());
+        }
+        if (search) {
+          const q = search.toLowerCase();
+          funds = funds.filter((f) =>
+            String(f.product_name || "").toLowerCase().includes(q) ||
+            String(f.amc_name || "").toLowerCase().includes(q) ||
+            String(f.fund_code || "").toLowerCase().includes(q)
+          );
+        }
+
+        return res.status(200).json({
+          success: true,
+          stats: {
+            totalSchemes,
+            activeSchemes,
+            totalInvestors,
+            totalAum,
+            totalTransactions: totalInvestors
+          },
+          funds
+        });
+      }
+    } catch (dbErr) {
+      // Fallback to memoryStore below
+    }
+
+    let funds = [...memoryStore.mutualFunds];
 
     if (category && category !== "All") {
       funds = funds.filter(f => f.category.toLowerCase().includes(category.toLowerCase()));
@@ -971,6 +1029,20 @@ exports.updateMutualFundStatus = async (req, res) => {
   try {
     const { id } = req.params;
     const { status } = req.body;
+    try {
+      const [rows] = await db.execute("SELECT * FROM sip_products WHERE id = ? LIMIT 1", [Number(id)]);
+      if (rows.length > 0) {
+        const nextStatus = status || (rows[0].status === "active" ? "inactive" : "active");
+        await db.execute("UPDATE sip_products SET status = ? WHERE id = ?", [nextStatus, Number(id)]);
+        return res.status(200).json({
+          success: true,
+          message: `Fund '${rows[0].product_name}' status updated to ${nextStatus}`,
+          fund: { ...rows[0], status: nextStatus }
+        });
+      }
+    } catch (dbErr) {
+      // Fallback to memoryStore below
+    }
     const fund = memoryStore.mutualFunds.find(f => f.id === Number(id));
     if (!fund) {
       return res.status(404).json({ success: false, message: "Mutual fund scheme not found" });

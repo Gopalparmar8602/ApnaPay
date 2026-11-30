@@ -216,7 +216,7 @@ const CustomerProfilePage = () => {
   // Dynamic States
   const [bankAccounts, setBankAccounts] = useState([]);
   const [upiHandles, setUpiHandles] = useState([]);
-  const [walletBalance, setWalletBalance] = useState('₹5,420.00');
+  const [walletBalance, setWalletBalance] = useState('₹0.00');
   const [preferences, setPreferences] = useState(null);
   const [loadingPrefs, setLoadingPrefs] = useState(true);
   const [copiedUpi, setCopiedUpi] = useState(false);
@@ -275,8 +275,9 @@ const CustomerProfilePage = () => {
           }
           if (walletRes.status === 'fulfilled') {
             const wData = walletRes.value?.data || walletRes.value;
-            if (wData?.balance !== undefined) {
-              setWalletBalance(`₹${Number(wData.balance).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`);
+            const rawBal = wData?.wallet?.balance ?? wData?.balance;
+            if (rawBal !== undefined && rawBal !== null) {
+              setWalletBalance(`₹${Number(rawBal).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`);
             }
           }
           if (prefsRes.status === 'fulfilled') {
@@ -583,7 +584,8 @@ const CustomerProfilePage = () => {
             setQrTouchStartX(null);
           }}
         >
-          {/* Sliding Track */}
+          {/* Sliding Track Viewport (clips adjacent slide cleanly inside card padding) */}
+          <div style={{ overflow: 'hidden', width: '100%' }}>
           <div
             style={{
               display: 'flex',
@@ -592,12 +594,12 @@ const CustomerProfilePage = () => {
             }}
           >
             {/* SLIDE 1: PERSONAL BHARAT UPI QR (BANK) */}
-            <div style={{ minWidth: '100%' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
+            <div style={{ minWidth: '100%', boxSizing: 'border-box' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '14px' }}>
                 <div style={{ fontSize: '11px', fontWeight: '800', color: '#00D5FF', letterSpacing: '0.8px', textTransform: 'uppercase' }}>
                   Personal Bharat UPI QR
                 </div>
-                <div style={{ fontSize: '11px', color: '#00E599', fontWeight: '700' }}>
+                <div style={{ fontSize: '11px', color: '#00E599', fontWeight: '700', whiteSpace: 'nowrap' }}>
                   ● Instant Settlement
                 </div>
               </div>
@@ -686,13 +688,13 @@ const CustomerProfilePage = () => {
               </div>
             </div>
 
-            {/* SLIDE 2: APNAPAY WALLET QR (DEMO) */}
-            <div style={{ minWidth: '100%' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
+            {/* SLIDE 2: APNAPAY WALLET QR */}
+            <div style={{ minWidth: '100%', boxSizing: 'border-box' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '14px' }}>
                 <div style={{ fontSize: '11px', fontWeight: '800', color: '#00E599', letterSpacing: '0.8px', textTransform: 'uppercase' }}>
-                  ApnaPay Wallet QR (Demo)
+                  ApnaPay Wallet QR
                 </div>
-                <div style={{ fontSize: '11px', color: '#00D5FF', fontWeight: '700' }}>
+                <div style={{ fontSize: '11px', color: '#00D5FF', fontWeight: '700', whiteSpace: 'nowrap' }}>
                   ● Balance: {walletBalance}
                 </div>
               </div>
@@ -780,6 +782,7 @@ const CustomerProfilePage = () => {
                 </button>
               </div>
             </div>
+          </div>
           </div>
 
           {/* Slide Switcher Row */}
