@@ -61,13 +61,21 @@ const walletService = {
     return response.data;
   },
 
-  // 8. POST /api/wallet/transfer - Wallet-to-wallet transfer
-  transfer: async ({ recipient, amount, note = '', mpin }) => {
+  // 8. Recipient lookup & Wallet-to-wallet transfer
+  lookupRecipient: async (recipient) => {
+    const response = await api.get('/wallet/recipient-lookup', {
+      params: { recipient }
+    });
+    return response.data;
+  },
+
+  transfer: async ({ recipient, amount, note = '', mpin, idempotencyKey }) => {
     const response = await api.post('/wallet/transfer', {
       recipient,
       amount,
       note,
-      mpin
+      mpin,
+      idempotencyKey
     });
     return response.data;
   },

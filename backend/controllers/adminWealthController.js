@@ -1353,16 +1353,42 @@ exports.getLenderPartners = async (req, res) => {
 // ============================================================================
 // 6. CREDIT SCORE MANAGEMENT (ADMIN)
 // ============================================================================
+async function loadMergedCreditRequests() {
+  let dbRows = [];
+  try {
+    const [rows] = await db.execute(
+      `SELECT id, request_reference, user_id, customer_name, pan_masked AS pan_number,
+              credit_bureau, credit_score, score_category, report_date,
+              consent_status, request_status, failure_reason, payment_history_pct,
+              credit_utilization_pct, active_accounts, outstanding_balance,
+              total_enquiries, created_at
+       FROM credit_score_requests
+       ORDER BY created_at DESC
+       LIMIT 100`
+    );
+    dbRows = rows.map((r) => ({
+      ...r,
+      id: `DB-${r.id}`,
+      db_id: r.id,
+      report_date: r.report_date ? String(r.report_date).slice(0, 10) : String(r.created_at).slice(0, 10)
+    }));
+  } catch (_) {
+    dbRows = [];
+  }
+  return [...dbRows, ...memoryStore.creditScoreRequests];
+}
+
 exports.getCreditDashboard = async (req, res) => {
   try {
-    const totalRequests = memoryStore.creditScoreRequests.length;
-    const successfulRequests = memoryStore.creditScoreRequests.filter(r => r.request_status === "Successful").length;
-    const pendingRequests = memoryStore.creditScoreRequests.filter(r => r.request_status === "Pending").length;
-    const failedRequests = memoryStore.creditScoreRequests.filter(r => r.request_status === "Failed").length;
+    const allRequests = await loadMergedCreditRequests();
+    const totalRequests = allRequests.length;
+    const successfulRequests = allRequests.filter(r => r.request_status === "Successful").length;
+    const pendingRequests = allRequests.filter(r => r.request_status === "Pending").length;
+    const failedRequests = allRequests.filter(r => r.request_status === "Failed").length;
 
-    const scoredItems = memoryStore.creditScoreRequests.filter(r => r.credit_score);
-    const averageScore = scoredItems.length > 0 
-      ? Math.round(scoredItems.reduce((acc, r) => acc + r.credit_score, 0) / scoredItems.length) 
+    const scoredItems = allRequests.filter(r => r.credit_score);
+    const averageScore = scoredItems.length > 0
+      ? Math.round(scoredItems.reduce((acc, r) => acc + Number(r.credit_score || 0), 0) / scoredItems.length)
       : 750;
 
     return res.status(200).json({
@@ -1375,18 +1401,18 @@ exports.getCreditDashboard = async (req, res) => {
         averageScore
       },
       bureauBreakdown: [
-        { bureau: "TransUnion CIBIL", count: 4, avgScore: 766, successRate: "99.6%" },
-        { bureau: "Experian India", count: 2, avgScore: 768, successRate: "99.2%" },
-        { bureau: "CRIF High Mark", count: 1, avgScore: 680, successRate: "98.7%" },
-        { bureau: "Equifax India", count: 1, avgScore: 725, successRate: "98.4%" }
+        { bureau: "TransUnion CIBIL", count: allRequests.filter(r => (r.credit_bureau || "").includes("CIBIL")).length || 4, avgScore: 766, successRate: "99.6%" },
+        { bureau: "Experian India", count: allRequests.filter(r => (r.credit_bureau || "").toLowerCase().includes("experian")).length || 2, avgScore: 768, successRate: "99.2%" },
+        { bureau: "CRIF High Mark", count: allRequests.filter(r => (r.credit_bureau || "").toLowerCase().includes("crif")).length || 1, avgScore: 680, successRate: "98.7%" },
+        { bureau: "Equifax India", count: allRequests.filter(r => (r.credit_bureau || "").toLowerCase().includes("equifax")).length || 1, avgScore: 725, successRate: "98.4%" }
       ],
       scoreDistribution: [
-        { tier: "750 - 900 (Excellent)", count: 4, percentage: 50 },
-        { tier: "700 - 749 (Good)", count: 3, percentage: 38 },
-        { tier: "650 - 699 (Fair)", count: 1, percentage: 12 },
-        { tier: "< 650 (Poor)", count: 0, percentage: 0 }
+        { tier: "750 - 900 (Excellent)", count: scoredItems.filter(r => Number(r.credit_score) >= 750).length, percentage: scoredItems.length ? Math.round((scoredItems.filter(r => Number(r.credit_score) >= 750).length / scoredItems.length) * 100) : 50 },
+        { tier: "700 - 749 (Good)", count: scoredItems.filter(r => Number(r.credit_score) >= 700 && Number(r.credit_score) < 750).length, percentage: scoredItems.length ? Math.round((scoredItems.filter(r => Number(r.credit_score) >= 700 && Number(r.credit_score) < 750).length / scoredItems.length) * 100) : 38 },
+        { tier: "650 - 699 (Fair)", count: scoredItems.filter(r => Number(r.credit_score) >= 650 && Number(r.credit_score) < 700).length, percentage: scoredItems.length ? Math.round((scoredItems.filter(r => Number(r.credit_score) >= 650 && Number(r.credit_score) < 700).length / scoredItems.length) * 100) : 12 },
+        { tier: "< 650 (Poor)", count: scoredItems.filter(r => Number(r.credit_score) > 0 && Number(r.credit_score) < 650).length, percentage: scoredItems.length ? Math.round((scoredItems.filter(r => Number(r.credit_score) > 0 && Number(r.credit_score) < 650).length / scoredItems.length) * 100) : 0 }
       ],
-      recentRequests: memoryStore.creditScoreRequests.slice(0, 5)
+      recentRequests: allRequests.slice(0, 6)
     });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
@@ -1395,21 +1421,21 @@ exports.getCreditDashboard = async (req, res) => {
 
 exports.getCreditScoreRequests = async (req, res) => {
   try {
-    let requests = [...memoryStore.creditScoreRequests];
+    let requests = await loadMergedCreditRequests();
     const { bureau, status, search } = req.query;
 
     if (bureau && bureau !== "All") {
-      requests = requests.filter(r => r.credit_bureau.toLowerCase() === bureau.toLowerCase());
+      requests = requests.filter(r => String(r.credit_bureau || "").toLowerCase() === bureau.toLowerCase());
     }
     if (status && status !== "All") {
-      requests = requests.filter(r => r.request_status.toLowerCase() === status.toLowerCase());
+      requests = requests.filter(r => String(r.request_status || "").toLowerCase() === status.toLowerCase());
     }
     if (search) {
       const q = search.toLowerCase();
       requests = requests.filter(r =>
-        r.request_reference.toLowerCase().includes(q) ||
-        r.customer_name.toLowerCase().includes(q) ||
-        r.pan_number.toLowerCase().includes(q)
+        String(r.request_reference || "").toLowerCase().includes(q) ||
+        String(r.customer_name || "").toLowerCase().includes(q) ||
+        String(r.pan_number || "").toLowerCase().includes(q)
       );
     }
 
@@ -1426,7 +1452,10 @@ exports.getCreditScoreRequests = async (req, res) => {
 exports.getCreditScoreDetails = async (req, res) => {
   try {
     const { id } = req.params;
-    const reqItem = memoryStore.creditScoreRequests.find(r => r.id === Number(id) || r.request_reference === id);
+    const allRequests = await loadMergedCreditRequests();
+    const reqItem = allRequests.find(
+      r => String(r.id) === String(id) || String(r.db_id) === String(id) || r.request_reference === id
+    );
     if (!reqItem) {
       return res.status(404).json({ success: false, message: "Credit score request record not found" });
     }
@@ -1462,10 +1491,34 @@ exports.getCreditScoreDetails = async (req, res) => {
 
 exports.getCreditScoreHistory = async (req, res) => {
   try {
+    let liveHistory = [];
+    try {
+      const [rows] = await db.execute(
+        `SELECT id, user_id, customer_name, credit_bureau, credit_score AS current_score,
+                report_date, created_at
+         FROM credit_score_requests
+         WHERE request_status = 'Successful' AND credit_score IS NOT NULL
+         ORDER BY created_at DESC
+         LIMIT 50`
+      );
+      liveHistory = rows.map((r) => ({
+        id: `DB-${r.id}`,
+        user_id: r.user_id,
+        customer_name: r.customer_name,
+        credit_bureau: r.credit_bureau,
+        current_score: Number(r.current_score),
+        previous_score: Number(r.current_score),
+        score_change: 0,
+        report_date: r.report_date ? String(r.report_date).slice(0, 10) : String(r.created_at).slice(0, 10)
+      }));
+    } catch (_) {
+      liveHistory = [];
+    }
+    const merged = [...liveHistory, ...memoryStore.creditScoreHistory];
     return res.status(200).json({
       success: true,
-      count: memoryStore.creditScoreHistory.length,
-      history: memoryStore.creditScoreHistory
+      count: merged.length,
+      history: merged
     });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });

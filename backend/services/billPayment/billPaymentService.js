@@ -42,14 +42,16 @@ class BillPaymentService {
     fetchReferenceId,
     amount,
     paymentMode = 'DEMO',
-    idempotencyKey = null
+    idempotencyKey = null,
+    providerReferenceOverride = null,
+    gatewayPaymentId = null
   }) {
     if (!userId) {
       throw { status: 401, message: 'Authentication required to process bill payments.' };
     }
 
     const cleanMode = String(paymentMode || 'DEMO').trim().toUpperCase();
-    const validModes = ['DEMO', 'WALLET', 'UPI', 'BANK_TRANSFER'];
+    const validModes = ['DEMO', 'WALLET', 'RAZORPAY', 'UPI', 'BANK_TRANSFER'];
     if (!validModes.includes(cleanMode)) {
       throw {
         status: 400,
@@ -158,31 +160,38 @@ class BillPaymentService {
         );
       }
 
-      // 6. Process Payment via Provider
+      // 6. Process Payment via Provider (or verified Razorpay capture)
       const txnReference = this._generateTxnReference();
-      const providerResult = await this.provider.processPayment({
-        payment: { txnReference, amount: verifiedAmount },
-        billFetch,
-        biller,
-        user,
-        paymentMode: cleanMode
-      });
+      const providerResult = cleanMode === 'RAZORPAY'
+        ? {
+            status: 'SUCCESS',
+            providerReference: providerReferenceOverride,
+            approvalCode: 'RAZORPAY_LIVE',
+            failureReason: null
+          }
+        : await this.provider.processPayment({
+            payment: { txnReference, amount: verifiedAmount },
+            billFetch,
+            biller,
+            user,
+            paymentMode: cleanMode
+          });
 
       const paymentStatus = providerResult.status || 'SUCCESS';
       const isSuccess = paymentStatus === 'SUCCESS';
       const isPending = paymentStatus === 'PENDING';
       const failureReason = providerResult.failureReason || null;
-      const providerReference = providerResult.providerReference || null;
+      const providerReference = providerReferenceOverride || providerResult.providerReference || null;
       const paidAt = isSuccess ? new Date() : null;
 
       // 7. Insert into bill_payments
       const [insertPayment] = await conn.execute(
         `INSERT INTO bill_payments (
           user_id, biller_id, customer_reference, bill_reference, txn_reference,
-          fetch_id, consumer_number, customer_name, amount, payment_mode,
+          fetch_id, consumer_number, customer_name, amount, payment_mode, payment_id,
           status, provider_reference, failure_reason, idempotency_key, due_date,
           paid_at, metadata
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           userId,
           biller.id,
@@ -194,6 +203,7 @@ class BillPaymentService {
           billFetch.customer_name,
           verifiedAmount,
           cleanMode,
+          gatewayPaymentId,
           paymentStatus,
           providerReference,
           failureReason,
@@ -202,7 +212,7 @@ class BillPaymentService {
           paidAt,
           JSON.stringify({
             approvalCode: providerResult.approvalCode || null,
-            provider: this.provider.providerCode,
+            provider: cleanMode === 'RAZORPAY' ? 'RAZORPAY' : this.provider.providerCode,
             paymentMode: cleanMode,
             billerCode: biller.billerCode,
             billerName: biller.billerName,
@@ -232,6 +242,12 @@ class BillPaymentService {
           `INSERT INTO transactions (user_id, payment_id, transaction_type, amount, status, description)
            VALUES (?, NULL, 'bill_payment', ?, 'success', ?)`,
           [userId, verifiedAmount, `Utility Bill Payment: ${biller.billerName} (Ref: ${txnReference})`]
+        );
+      } else if (cleanMode === 'RAZORPAY' && isSuccess) {
+        await conn.execute(
+          `INSERT INTO transactions (user_id, payment_id, transaction_type, amount, status, description)
+           VALUES (?, ?, 'bill_payment', ?, 'success', ?)`,
+          [userId, gatewayPaymentId, verifiedAmount, `Razorpay Bill Payment: ${biller.billerName} (${providerReference || txnReference})`]
         );
       } else if (cleanMode === 'WALLET' && !isSuccess && walletRecord) {
         // Rollback wallet deduction if provider rejected payment
@@ -330,11 +346,16 @@ class BillPaymentService {
           state: biller.state || parsedMeta.state,
           regionName: biller.regionName || parsedMeta.regionName
         },
-        isDemo: true,
+        isDemo: cleanMode !== 'RAZORPAY',
         receipt: {
           receiptNo: `REC-${txnReference}`,
           transactionDate: new Date().toISOString(),
-          paymentChannel: cleanMode === 'WALLET' ? 'ApnaPay Wallet Balance' : 'ApnaPay Instant BBPS Demo Gateway',
+          paymentChannel:
+            cleanMode === 'WALLET'
+              ? 'ApnaPay Wallet Balance'
+              : cleanMode === 'RAZORPAY'
+                ? 'Razorpay Live Payment Gateway'
+                : 'ApnaPay Instant BBPS Demo Gateway',
           status: paymentStatus
         }
       };

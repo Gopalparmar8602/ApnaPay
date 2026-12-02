@@ -1,8 +1,11 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useAuth } from '../../context/AuthContext';
 import api from '../../services/api';
 import walletService from '../../services/walletService';
 import bankAccountService from '../../services/bankAccountService';
+import razorpayService from '../../services/razorpayService';
+import openRazorpayCheckout from '../../utils/razorpayCheckout';
 import MpinModal from '../../components/MpinModal';
 import {
   SmartphoneIcon,
@@ -17,6 +20,8 @@ import {
   ShieldCheckIcon,
   WalletIcon,
   LandmarkIcon,
+  CreditCardIcon,
+  DownloadIcon,
   EyeIcon,
   EyeOffIcon
 } from '../../components/Icons';
@@ -31,15 +36,18 @@ const formatINR = (val) =>
 
 const CustomerRechargePage = () => {
   const navigate = useNavigate();
+  const { user } = useAuth();
 
   // Step state: 'number' | 'plans' | 'confirm' | 'success'
   const [step, setStep] = useState('number');
 
   // Backend data
   const [operators, setOperators] = useState([]);
+  const [circles, setCircles] = useState([]);
   const [plans, setPlans] = useState([]);
   const [history, setHistory] = useState([]);
   const [walletBalance, setWalletBalance] = useState('₹0.00');
+  const [numericWalletBalance, setNumericWalletBalance] = useState(0);
   const [bankAccounts, setBankAccounts] = useState([]);
   const [loading, setLoading] = useState(true);
   const [plansLoading, setPlansLoading] = useState(false);
@@ -47,45 +55,76 @@ const CustomerRechargePage = () => {
   // Selected recharge state
   const [mobileNumber, setMobileNumber] = useState('');
   const [selectedOperatorId, setSelectedOperatorId] = useState('');
+  const [selectedCircleId, setSelectedCircleId] = useState('28');
+  const [selectedCircleName, setSelectedCircleName] = useState('All India (except Delhi/Mumbai)');
+  const [detectingOperator, setDetectingOperator] = useState(false);
+  const [detectionNote, setDetectionNote] = useState('');
+  const [planSource, setPlanSource] = useState('local_catalog');
   const [planSearch, setPlanSearch] = useState('');
   const [planCategory, setPlanCategory] = useState('all'); // 'all' | 'popular' | 'unlimited' | 'true5g' | 'data' | 'yearly' | 'ott' | 'topup'
   const [selectedPlan, setSelectedPlan] = useState(null);
   const [customAmount, setCustomAmount] = useState('');
 
   // Payment Method & PIN step state
-  const [paymentSource, setPaymentSource] = useState('wallet'); // 'wallet' | 'bank:<id>'
+  const [paymentSource, setPaymentSource] = useState('wallet'); // 'wallet' | 'bank:<id>' | 'razorpay'
   const [rechargePin, setRechargePin] = useState('');
   const [showRechargePin, setShowRechargePin] = useState(false);
   const [pinError, setPinError] = useState('');
   const [showSetMpinModal, setShowSetMpinModal] = useState(false);
 
-  // Submission & feedback
+  // Submission, Idempotency & Result state
   const [submitting, setSubmitting] = useState(false);
+  const [checkingStatus, setCheckingStatus] = useState(false);
+  const [idempotencyKey, setIdempotencyKey] = useState(() => `RCH-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`);
   const [errorMsg, setErrorMsg] = useState('');
   const [receiptData, setReceiptData] = useState(null);
+  const inFlightRef = useRef(false);
+
+  const fetchPlansForSelection = useCallback(async (opId, opCode, stateId, numberStr) => {
+    setPlansLoading(true);
+    try {
+      const res = await api.post('/recharge/live-plans', {
+        operator_id: opId || undefined,
+        operator_code: opCode || undefined,
+        state_id: stateId || '28',
+        number: numberStr || undefined
+      });
+      if (Array.isArray(res?.data?.data) && res.data.data.length > 0) {
+        setPlans(res.data.data);
+        setPlanSource(res.data.source || 'local_catalog');
+      }
+    } catch (_) {
+    } finally {
+      setPlansLoading(false);
+    }
+  }, []);
 
   const loadInitialData = useCallback(async () => {
     setLoading(true);
     setErrorMsg('');
     try {
-      const [opRes, histRes, plansRes, walRes, bankRes] = await Promise.allSettled([
+      const [opRes, circRes, histRes, plansRes, walRes, bankRes] = await Promise.allSettled([
         api.get('/recharge/operators'),
+        api.get('/recharge/circles'),
         api.get('/recharge/history'),
-        api.get('/recharge/plans'),
+        api.get('/recharge/plans?live=0'),
         walletService.getBalance(),
         bankAccountService.getLinkedAccounts()
       ]);
 
       if (walRes.status === 'fulfilled') {
-        setWalletBalance(walRes.value?.data?.formattedBalance || formatINR(walRes.value?.data?.available_balance || 0));
+        const rawBal = parseFloat(walRes.value?.data?.availableBalance ?? walRes.value?.data?.available_balance ?? walRes.value?.data?.balance ?? 0) || 0;
+        setNumericWalletBalance(rawBal);
+        setWalletBalance(walRes.value?.data?.formattedBalance || formatINR(rawBal));
       }
 
       if (bankRes.status === 'fulfilled') {
         const banks = bankRes.value?.data || [];
         setBankAccounts(banks);
-        if (banks.length > 0 && paymentSource === 'wallet') {
-          // Keep wallet default unless user picks bank
-        }
+      }
+
+      if (circRes.status === 'fulfilled' && Array.isArray(circRes.value?.data?.data)) {
+        setCircles(circRes.value.data.data);
       }
 
       if (opRes.status === 'fulfilled') {
@@ -101,6 +140,7 @@ const CustomerRechargePage = () => {
 
       if (plansRes.status === 'fulfilled') {
         setPlans(plansRes.value?.data?.data || plansRes.value?.data?.plans || []);
+        setPlanSource(plansRes.value?.data?.source || 'local_catalog');
       }
 
       if (histRes.status === 'fulfilled') {
@@ -117,29 +157,62 @@ const CustomerRechargePage = () => {
     loadInitialData();
   }, [loadInitialData]);
 
-  const handleNumberContinue = (e) => {
+  const handleNumberContinue = async (e) => {
     e.preventDefault();
     setErrorMsg('');
+    setDetectionNote('');
     if (!/^[6-9]\d{9}$/.test(mobileNumber)) {
       setErrorMsg('Please enter a valid 10-digit Indian mobile number.');
       return;
     }
-    setPlansLoading(true);
+
+    setDetectingOperator(true);
     setStep('plans');
-    setTimeout(() => setPlansLoading(false), 300);
+
+    let targetOpId = selectedOperatorId;
+    let targetOpCode = operators.find((o) => String(o.id) === String(selectedOperatorId))?.operator_code;
+    let targetStateId = selectedCircleId || '28';
+
+    try {
+      const lookupRes = await api.post('/recharge/operator-lookup', { mobile_number: mobileNumber });
+      if (lookupRes?.data?.detected && lookupRes.data?.data) {
+        const det = lookupRes.data.data;
+        if (det.operator_id) {
+          targetOpId = String(det.operator_id);
+          setSelectedOperatorId(targetOpId);
+        }
+        if (det.operator_code) targetOpCode = det.operator_code;
+        if (det.state_id) {
+          targetStateId = String(det.state_id);
+          setSelectedCircleId(targetStateId);
+        }
+        if (det.state) setSelectedCircleName(det.state);
+        setDetectionNote(`Detected: ${det.operator_name}${det.state ? ` • ${det.state}` : ''}`);
+      } else if (lookupRes?.data?.providerNotice) {
+        setDetectionNote('Auto-detection unavailable until ZuelPay IP whitelist is configured. Please confirm operator & circle below.');
+      }
+    } catch (_) {
+      setDetectionNote('Select your operator & circle below.');
+    } finally {
+      setDetectingOperator(false);
+    }
+
+    await fetchPlansForSelection(targetOpId, targetOpCode, targetStateId, mobileNumber);
   };
 
   const handleSelectRecent = (item) => {
     const num = String(item.mobile_number || '').replace(/\D/g, '').slice(-10);
     if (num) setMobileNumber(num);
     if (item.operator_id) setSelectedOperatorId(String(item.operator_id));
+    if (item.state_id) setSelectedCircleId(String(item.state_id));
+    if (item.circle_name) setSelectedCircleName(item.circle_name);
     setErrorMsg('');
     setStep('plans');
   };
 
   const selectedOperator = operators.find((o) => String(o.id) === String(selectedOperatorId)) || operators[0] || null;
 
-  const operatorPlans = plans.filter((p) => !selectedOperatorId || String(p.operator_id) === String(selectedOperatorId));
+  const operatorPlans = plans.filter((p) => !selectedOperatorId || !p.operator_id || String(p.operator_id) === String(selectedOperatorId));
 
   const filteredPlans = operatorPlans.filter((p) => {
     const q = planSearch.trim().toLowerCase();
@@ -164,27 +237,114 @@ const CustomerRechargePage = () => {
 
   const suggestedPlans = operatorPlans.filter((p) => [19, 349].includes(parseFloat(p.amount))).slice(0, 2);
 
+  const newIdempKey = () => `RCH-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+
   const handleSelectPlan = (plan) => {
     setSelectedPlan(plan);
     setCustomAmount(String(parseFloat(plan.amount) || ''));
     setErrorMsg('');
+    setIdempotencyKey(newIdempKey());
     setStep('confirm');
   };
 
   const handleProceedCustomAmount = () => {
     const amt = parseFloat(customAmount);
-    if (!amt || isNaN(amt) || amt <= 0) {
-      setErrorMsg('Please enter a valid recharge amount greater than ₹0.');
+    const minAmt = Number(selectedOperator?.mina || 10);
+    const maxAmt = Number(selectedOperator?.maxa || 10000);
+    if (!amt || isNaN(amt) || amt < minAmt || amt > maxAmt) {
+      setErrorMsg(`Please enter a valid recharge amount between ₹${minAmt} and ₹${maxAmt}.`);
       return;
     }
     setSelectedPlan(null);
     setErrorMsg('');
+    setIdempotencyKey(newIdempKey());
     setStep('confirm');
+  };
+
+  const handleRazorpayRecharge = async () => {
+    if (submitting || inFlightRef.current) return;
+    const amt = selectedPlan ? parseFloat(selectedPlan.amount) : parseFloat(customAmount);
+    if (!/^[6-9]\d{9}$/.test(mobileNumber)) {
+      setErrorMsg('Invalid 10-digit mobile number.');
+      return;
+    }
+    if (!amt || amt < 1) {
+      setErrorMsg('Minimum recharge amount for Razorpay is ₹1.');
+      return;
+    }
+
+    inFlightRef.current = true;
+    setSubmitting(true);
+    setErrorMsg('');
+    try {
+      const orderRes = await razorpayService.createRechargeOrder({
+        operator_id: Number(selectedOperatorId || selectedOperator?.id || 1),
+        operator_code: selectedOperator?.operator_code,
+        plan_id: selectedPlan ? selectedPlan.id : undefined,
+        plan_summary: selectedPlan?.plan_name || undefined,
+        state_id: selectedCircleId,
+        circle_name: selectedCircleName,
+        mobile_number: mobileNumber,
+        amount: amt
+      });
+      const orderData = orderRes?.data;
+      if (!orderData?.orderId || !orderData?.keyId) {
+        throw new Error(orderRes?.message || 'Unable to initiate Razorpay recharge order.');
+      }
+
+      const rzpResp = await openRazorpayCheckout({
+        keyId: orderData.keyId,
+        orderId: orderData.orderId,
+        amountPaise: orderData.amountPaise,
+        currency: orderData.currency || 'INR',
+        name: 'ApnaPay Recharge',
+        description: `Recharge +91 ${mobileNumber} (${selectedOperator?.operator_name || 'Operator'})`,
+        prefill: {
+          name: user?.fullName || user?.full_name || '',
+          email: user?.email || '',
+          contact: user?.phone || mobileNumber
+        },
+        notes: { purpose: 'recharge', mobile_number: mobileNumber }
+      });
+
+      setStep('processing');
+      const verifyRes = await razorpayService.verifyRechargePayment({
+        ...rzpResp,
+        operator_id: Number(selectedOperatorId || selectedOperator?.id || 1),
+        operator_code: selectedOperator?.operator_code,
+        plan_id: selectedPlan ? selectedPlan.id : undefined,
+        mobile_number: mobileNumber
+      });
+
+      const payload = verifyRes?.data || {};
+      setReceiptData({
+        ...payload,
+        mobile_number: payload.mobile_number || mobileNumber,
+        operator_name: payload.operator_name || selectedOperator?.operator_name || 'Prepaid Operator',
+        circle_name: payload.circle_name || selectedCircleName,
+        amount: payload.amount || amt,
+        status: String(payload.status || (verifyRes?.success ? 'success' : 'failed')).toLowerCase(),
+        message: verifyRes?.message
+      });
+      setStep('result');
+      loadInitialData();
+    } catch (err) {
+      if (err?.cancelled) {
+        setErrorMsg('Razorpay payment cancelled. You can retry anytime.');
+        setStep('confirm');
+      } else {
+        setErrorMsg(err?.response?.data?.message || err?.message || 'Razorpay recharge failed. Please try again.');
+        setStep('confirm');
+      }
+    } finally {
+      inFlightRef.current = false;
+      setSubmitting(false);
+    }
   };
 
   const handleExecuteRecharge = async (e) => {
     if (e && e.preventDefault) e.preventDefault();
-    if (submitting) return;
+    if (submitting || inFlightRef.current) return;
     setPinError('');
 
     if (!/^\d{4}$|^\d{6}$/.test(rechargePin)) {
@@ -201,9 +361,15 @@ const CustomerRechargePage = () => {
       setErrorMsg('Invalid recharge amount.');
       return;
     }
+    if (paymentSource === 'wallet' && amt > numericWalletBalance) {
+      setPinError(`Insufficient ApnaPay Wallet balance (${walletBalance} available). Add money or select Razorpay / Linked Bank.`);
+      return;
+    }
 
+    inFlightRef.current = true;
     setSubmitting(true);
     setErrorMsg('');
+    setStep('processing');
     try {
       // If a linked bank account is selected, verify its UPI PIN via backend first
       if (paymentSource.startsWith('bank:')) {
@@ -212,40 +378,102 @@ const CustomerRechargePage = () => {
         await bankAccountService.checkBalance(bankId, rechargePin, bankObj ? !bankObj.hasUpiPin : false);
       }
 
-      const res = await api.post('/recharge/create', {
+      const res = await api.post('/recharge/payment', {
         operator_id: Number(selectedOperatorId || selectedOperator?.id || 1),
+        operatorCode: selectedOperator?.operator_code,
+        operator_code: selectedOperator?.operator_code,
         plan_id: selectedPlan ? selectedPlan.id : undefined,
+        plan_summary: selectedPlan?.plan_name || undefined,
+        state_id: selectedCircleId,
+        circle_name: selectedCircleName,
+        mobileNumber: mobileNumber,
         mobile_number: mobileNumber,
         amount: amt,
         payment_source: paymentSource,
+        idempotency_key: idempotencyKey,
         ...(paymentSource === 'wallet' ? { mpin: rechargePin } : {})
       });
-      setReceiptData(
-        res?.data?.data || {
-          mobile_number: mobileNumber,
-          operator_name: selectedOperator?.operator_name || 'Prepaid Operator',
-          amount: amt,
-          status: 'success',
-          reference: `RCH-${Date.now().toString().slice(-6)}`
-        }
-      );
+      const payload = res?.data?.data || {};
+      setReceiptData({
+        ...payload,
+        mobile_number: payload.mobile_number || mobileNumber,
+        operator_name: payload.operator_name || selectedOperator?.operator_name || 'Prepaid Operator',
+        circle_name: payload.circle_name || selectedCircleName,
+        amount: payload.amount || amt,
+        status: String(payload.status || (res?.data?.success ? 'success' : 'failed')).toLowerCase(),
+        message: res?.data?.message || payload.failure_reason
+      });
       setRechargePin('');
-      setStep('success');
+      setStep('result');
       loadInitialData();
     } catch (err) {
       if (err?.response?.data?.code === 'MPIN_NOT_SET') {
         setShowSetMpinModal(true);
+        setStep('pin');
         return;
       }
       const msg = err?.response?.data?.message || 'Recharge authorization failed. Please try again.';
-      if (err?.response?.status === 401 || err?.response?.data?.code === 'INVALID_PIN') {
+      if (
+        err?.response?.status === 401 ||
+        err?.response?.data?.code === 'INVALID_PIN' ||
+        err?.response?.data?.code === 'INVALID_MPIN' ||
+        err?.response?.data?.code === 'INSUFFICIENT_WALLET_BALANCE' ||
+        err?.response?.data?.code === 'MPIN_LOCKED'
+      ) {
         setPinError(msg);
+        setStep('pin');
       } else {
         setErrorMsg(msg);
+        setStep('confirm');
       }
     } finally {
+      inFlightRef.current = false;
       setSubmitting(false);
     }
+  };
+
+  const handleCheckRechargeStatus = async () => {
+    if (!receiptData?.recharge_id || checkingStatus) return;
+    setCheckingStatus(true);
+    try {
+      const res = await api.get(`/recharge/${receiptData.recharge_id}`);
+      const d = res?.data?.data;
+      if (d) {
+        setReceiptData((prev) => ({
+          ...prev,
+          ...d,
+          status: String(d.status || prev.status).toLowerCase(),
+          message: d.failure_reason || prev.message
+        }));
+      }
+    } catch (err) {
+      setErrorMsg(err?.response?.data?.message || 'Unable to check status right now.');
+    } finally {
+      setCheckingStatus(false);
+    }
+  };
+
+  const handleDownloadReceipt = () => {
+    if (!receiptData) return;
+    const html = `<!DOCTYPE html><html><head><meta charset="utf-8"/><title>ApnaPay Recharge Receipt</title><style>body{font-family:Arial,sans-serif;padding:30px;color:#0f172a;background:#f8fafc}.box{max-width:480px;margin:0 auto;background:#fff;border:1px solid #cbd5e1;border-radius:12px;padding:24px}.amt{font-size:30px;font-weight:800;color:#059669;margin:10px 0}table{width:100%;border-collapse:collapse;margin-top:14px;font-size:13px}td{padding:8px 4px;border-bottom:1px solid #e2e8f0}td:first-child{color:#64748b}td:last-child{text-align:right;font-weight:600}</style></head><body><div class="box"><h2 style="margin:0;color:#0284c7">ApnaPay Mobile Recharge</h2><div style="font-size:12px;color:#64748b">Status: ${String(receiptData.status || '').toUpperCase()}</div><div class="amt">${formatINR(receiptData.amount)}</div><table><tr><td>Mobile Number</td><td>+91 ${receiptData.mobile_number}</td></tr><tr><td>Operator</td><td>${receiptData.operator_name}</td></tr><tr><td>Circle</td><td>${receiptData.circle_name || 'All India'}</td></tr><tr><td>Transaction ID</td><td>${receiptData.transaction_code || receiptData.agent_id || receiptData.recharge_id || 'N/A'}</td></tr><tr><td>Provider Ref</td><td>${receiptData.utr_number || receiptData.provider_reference || 'N/A'}</td></tr><tr><td>Date & Time</td><td>${new Date(receiptData.created_at || Date.now()).toLocaleString('en-IN')}</td></tr>${receiptData.refund_status ? `<tr><td>Refund Status</td><td>${receiptData.refund_status}</td></tr>` : ''}</table></div><script>window.onload=function(){window.print();}</script></body></html>`;
+    const win = window.open('', '_blank', 'width=600,height=700');
+    if (win) {
+      win.document.open();
+      win.document.write(html);
+      win.document.close();
+    }
+  };
+
+  const handleDoneReset = () => {
+    setStep('number');
+    setSelectedPlan(null);
+    setCustomAmount('');
+    setReceiptData(null);
+    setRechargePin('');
+    setPinError('');
+    setErrorMsg('');
+    setIdempotencyKey(newIdempKey());
+    loadInitialData();
   };
 
   return (
@@ -457,7 +685,9 @@ const CustomerRechargePage = () => {
                     +91 {mobileNumber}
                   </div>
                   <div style={{ fontSize: '12px', color: '#00D5FF' }}>
-                    {selectedOperator?.operator_name || 'Prepaid Operator'}
+                    {detectingOperator
+                      ? 'Detecting operator & circle...'
+                      : `${selectedOperator?.operator_name || 'Prepaid Operator'} • ${selectedCircleName}`}
                   </div>
                 </div>
               </div>
@@ -465,7 +695,12 @@ const CustomerRechargePage = () => {
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <select
                   value={selectedOperatorId}
-                  onChange={(e) => setSelectedOperatorId(e.target.value)}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setSelectedOperatorId(nextId);
+                    const op = operators.find((o) => String(o.id) === String(nextId));
+                    fetchPlansForSelection(nextId, op?.operator_code, selectedCircleId, mobileNumber);
+                  }}
                   className="auth-input"
                   style={{ width: 'auto', height: '36px', fontSize: '12.5px', padding: '0 10px' }}
                 >
@@ -475,6 +710,26 @@ const CustomerRechargePage = () => {
                     </option>
                   ))}
                 </select>
+                {circles.length > 0 && (
+                  <select
+                    value={selectedCircleId}
+                    onChange={(e) => {
+                      const stId = e.target.value;
+                      const cObj = circles.find((c) => String(c.state_id) === String(stId));
+                      setSelectedCircleId(stId);
+                      setSelectedCircleName(cObj?.name || 'All India');
+                      fetchPlansForSelection(selectedOperatorId, selectedOperator?.operator_code, stId, mobileNumber);
+                    }}
+                    className="auth-input"
+                    style={{ width: 'auto', maxWidth: '190px', height: '36px', fontSize: '12.5px', padding: '0 10px' }}
+                  >
+                    {circles.map((c) => (
+                      <option key={c.state_id} value={c.state_id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <button
                   type="button"
                   onClick={() => setStep('number')}
@@ -484,6 +739,14 @@ const CustomerRechargePage = () => {
                 </button>
               </div>
             </div>
+            {(detectionNote || planSource === 'zuelpay') && (
+              <div style={{ marginTop: '10px', fontSize: '11.5px', color: '#94A3B8', display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                <span>{detectionNote || `Operator: ${selectedOperator?.operator_name}`}</span>
+                <span style={{ color: planSource === 'zuelpay' ? '#10B981' : '#38BDF8', fontWeight: '700' }}>
+                  {planSource === 'zuelpay' ? '● Live ZuelPay Plans' : '● Operator Catalog'}
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Suggested Plans Strip */}
@@ -716,11 +979,23 @@ const CustomerRechargePage = () => {
               <span style={{ color: '#A9BDD7' }}>Operator:</span>
               <span style={{ color: '#00D5FF', fontWeight: '700' }}>{selectedOperator?.operator_name || 'Prepaid'}</span>
             </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span style={{ color: '#A9BDD7' }}>Circle / State:</span>
+              <span style={{ color: '#FFFFFF', fontWeight: '600' }}>{selectedCircleName}</span>
+            </div>
             {selectedPlan && (
-              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                <span style={{ color: '#A9BDD7' }}>Selected Plan:</span>
-                <span style={{ color: '#FFFFFF', fontWeight: '600' }}>{selectedPlan.plan_name} ({selectedPlan.validity_days} Days)</span>
-              </div>
+              <>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#A9BDD7' }}>Selected Plan:</span>
+                  <span style={{ color: '#FFFFFF', fontWeight: '600' }}>{selectedPlan.plan_name} ({selectedPlan.validity_days || selectedPlan.validity_label || 'N/A'} {selectedPlan.validity_days ? 'Days' : ''})</span>
+                </div>
+                {(selectedPlan.benefits?.data || selectedPlan.description) && (
+                  <div style={{ fontSize: '11.5px', color: '#94A3B8', background: '#050E1C', padding: '8px 10px', borderRadius: '8px' }}>
+                    {selectedPlan.benefits?.data ? `Data: ${selectedPlan.benefits.data} • ` : ''}
+                    {selectedPlan.description || selectedPlan.benefits?.voice || ''}
+                  </div>
+                )}
+              </>
             )}
             <div style={{ borderTop: '1px solid #17385D', paddingTop: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <span style={{ color: '#A9BDD7', fontWeight: '600' }}>Total Payable:</span>
@@ -799,6 +1074,34 @@ const CustomerRechargePage = () => {
                   </button>
                 );
               })}
+
+              <button
+                type="button"
+                onClick={() => setPaymentSource('razorpay')}
+                style={{
+                  width: '100%',
+                  background: '#071426',
+                  border: paymentSource === 'razorpay' ? '1.5px solid #00D5FF' : '1px solid #17385D',
+                  borderRadius: '10px',
+                  padding: '11px 14px',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  cursor: 'pointer',
+                  textAlign: 'left'
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <CreditCardIcon size={18} style={{ color: '#00D5FF' }} />
+                  <div>
+                    <div style={{ fontSize: '13.5px', fontWeight: '700', color: '#FFFFFF' }}>Razorpay Payment Gateway</div>
+                    <div style={{ fontSize: '11.5px', color: '#A9BDD7' }}>UPI, Debit/Credit Card &amp; NetBanking (Live)</div>
+                  </div>
+                </div>
+                <span style={{ fontSize: '11px', fontWeight: '800', color: paymentSource === 'razorpay' ? '#00D5FF' : '#6B87A8' }}>
+                  {paymentSource === 'razorpay' ? '✓ SELECTED' : 'Select'}
+                </span>
+              </button>
             </div>
           </div>
 
@@ -808,12 +1111,18 @@ const CustomerRechargePage = () => {
               onClick={() => setStep('plans')}
               className="auth-button secondary"
               style={{ flex: 1, height: '42px', margin: 0, fontSize: '13px' }}
+              disabled={submitting}
             >
               Change Plan
             </button>
             <button
               type="button"
+              disabled={submitting}
               onClick={() => {
+                if (paymentSource === 'razorpay') {
+                  handleRazorpayRecharge();
+                  return;
+                }
                 setRechargePin('');
                 setPinError('');
                 setStep('pin');
@@ -822,7 +1131,13 @@ const CustomerRechargePage = () => {
               style={{ flex: 2, height: '42px', margin: 0, fontSize: '13.5px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
             >
               <ZapIcon size={15} />
-              <span>Pay {formatINR(selectedPlan ? selectedPlan.amount : customAmount)} →</span>
+              <span>
+                {submitting
+                  ? 'Opening Razorpay...'
+                  : paymentSource === 'razorpay'
+                    ? `Pay ${formatINR(selectedPlan ? selectedPlan.amount : customAmount)} via Razorpay →`
+                    : `Pay ${formatINR(selectedPlan ? selectedPlan.amount : customAmount)} →`}
+              </span>
             </button>
           </div>
         </div>
@@ -924,43 +1239,159 @@ const CustomerRechargePage = () => {
       )}
 
       {/* ========================================================= */}
-      {/* STEP 4: RECHARGE SUCCESS RECEIPT                          */}
+      {/* STEP 4: PROCESSING OVERLAY                                */}
       {/* ========================================================= */}
-      {step === 'success' && receiptData && (
-        <div className="dashboard-card" style={{ margin: 0, padding: '24px', textAlign: 'center' }}>
-          <div style={{ width: '54px', height: '54px', borderRadius: '50%', background: 'rgba(0, 229, 153, 0.16)', color: '#00E599', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 12px' }}>
-            <CheckCircleIcon size={28} />
-          </div>
-          <h3 style={{ fontSize: '19px', fontWeight: '800', color: '#FFFFFF', margin: '0 0 4px' }}>
-            Mobile Recharge Successful!
+      {step === 'processing' && (
+        <div className="dashboard-card" style={{ margin: 0, padding: '44px 24px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '12px' }}>
+          <span style={{ color: '#00D5FF', display: 'inline-flex' }}>
+            <RefreshCwIcon size={38} className="animate-spin" />
+          </span>
+          <h3 style={{ fontSize: '18px', fontWeight: '800', color: '#FFFFFF', margin: 0 }}>
+            Processing Mobile Recharge...
           </h3>
-          <p style={{ fontSize: '13px', color: '#A9BDD7', margin: '0 0 16px' }}>
-            +91 {receiptData.mobile_number || mobileNumber} • {receiptData.operator_name || selectedOperator?.operator_name}
+          <p style={{ fontSize: '12.5px', color: '#A9BDD7', margin: 0 }}>
+            Contacting {selectedOperator?.operator_name} via ZuelPay Gateway for +91 {mobileNumber}
+          </p>
+        </div>
+      )}
+
+      {/* ========================================================= */}
+      {/* STEP 5: RECHARGE RESULT SCREEN (SUCCESS / PENDING / FAILED)*/}
+      {/* ========================================================= */}
+      {step === 'result' && receiptData && (
+        <div className="dashboard-card" style={{ margin: 0, padding: '26px 22px', textAlign: 'center' }}>
+          {receiptData.status === 'success' && (
+            <>
+              <div style={{ width: '58px', height: '58px', borderRadius: '50%', background: 'rgba(0, 229, 153, 0.16)', color: '#00E599', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 12px' }}>
+                <CheckCircleIcon size={30} />
+              </div>
+              <h3 style={{ fontSize: '20px', fontWeight: '800', color: '#FFFFFF', margin: '0 0 4px' }}>
+                Recharge Successful!
+              </h3>
+            </>
+          )}
+          {receiptData.status === 'pending' && (
+            <>
+              <div style={{ width: '58px', height: '58px', borderRadius: '50%', background: 'rgba(245, 158, 11, 0.16)', color: '#F59E0B', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 12px' }}>
+                <HistoryIcon size={28} />
+              </div>
+              <h3 style={{ fontSize: '20px', fontWeight: '800', color: '#FFFFFF', margin: '0 0 4px' }}>
+                Recharge Pending
+              </h3>
+            </>
+          )}
+          {receiptData.status === 'failed' && (
+            <>
+              <div style={{ width: '58px', height: '58px', borderRadius: '50%', background: 'rgba(239, 68, 68, 0.16)', color: '#EF4444', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 12px' }}>
+                <AlertCircleIcon size={30} />
+              </div>
+              <h3 style={{ fontSize: '20px', fontWeight: '800', color: '#FFFFFF', margin: '0 0 4px' }}>
+                Recharge Failed
+              </h3>
+            </>
+          )}
+
+          <p style={{ fontSize: '12.5px', color: receiptData.status === 'failed' ? '#FCA5A5' : '#A9BDD7', margin: '0 0 12px' }}>
+            {receiptData.message || `+91 ${receiptData.mobile_number || mobileNumber} • ${receiptData.operator_name || selectedOperator?.operator_name}`}
           </p>
 
-          <div style={{ fontSize: '26px', fontWeight: '900', color: '#00E599', marginBottom: '18px' }}>
+          <div style={{ fontSize: '30px', fontWeight: '900', color: receiptData.status === 'success' ? '#00E599' : '#FFFFFF', marginBottom: '16px' }}>
             {formatINR(receiptData.amount)}
           </div>
 
+          <div style={{ background: '#071426', border: '1px solid #17385D', borderRadius: '12px', padding: '14px', textAlign: 'left', fontSize: '12.5px', display: 'flex', flexDirection: 'column', gap: '8px', marginBottom: '18px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span style={{ color: '#A9BDD7' }}>Recharge Status</span>
+              <strong style={{ color: receiptData.status === 'success' ? '#00E599' : receiptData.status === 'failed' ? '#EF4444' : '#F59E0B', textTransform: 'uppercase' }}>
+                {receiptData.status || 'PENDING'}
+              </strong>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span style={{ color: '#A9BDD7' }}>Mobile Number</span>
+              <strong style={{ color: '#FFFFFF' }}>+91 {receiptData.mobile_number || mobileNumber}</strong>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span style={{ color: '#A9BDD7' }}>Operator</span>
+              <strong style={{ color: '#00D5FF' }}>{receiptData.operator_name || selectedOperator?.operator_name}</strong>
+            </div>
+            {receiptData.circle_name && (
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span style={{ color: '#A9BDD7' }}>Circle / State</span>
+                <span style={{ color: '#FFFFFF' }}>{receiptData.circle_name}</span>
+              </div>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span style={{ color: '#A9BDD7' }}>ApnaPay Transaction ID</span>
+              <span style={{ color: '#FFFFFF', fontFamily: 'monospace' }}>
+                {receiptData.transaction_code || receiptData.agent_id || `RCH${receiptData.recharge_id || ''}`}
+              </span>
+            </div>
+            {(receiptData.utr_number || receiptData.provider_reference) && (
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span style={{ color: '#A9BDD7' }}>ZuelPay Ref / UTR</span>
+                <span style={{ color: '#00D5FF', fontFamily: 'monospace' }}>
+                  {receiptData.utr_number || receiptData.provider_reference}
+                </span>
+              </div>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+              <span style={{ color: '#A9BDD7' }}>Date &amp; Time</span>
+              <span style={{ color: '#FFFFFF' }}>
+                {new Date(receiptData.created_at || Date.now()).toLocaleString('en-IN')}
+              </span>
+            </div>
+            {receiptData.refund_status && (
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span style={{ color: '#A9BDD7' }}>Refund Status</span>
+                <strong style={{ color: '#10B981' }}>{receiptData.refund_status}</strong>
+              </div>
+            )}
+          </div>
+
           <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap' }}>
+            {receiptData.status === 'success' && (
+              <button
+                type="button"
+                onClick={handleDownloadReceipt}
+                className="auth-button secondary"
+                style={{ width: 'auto', padding: '0 16px', height: '38px', margin: 0, fontSize: '13px', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+              >
+                <DownloadIcon size={14} />
+                <span>Download Receipt</span>
+              </button>
+            )}
+            {receiptData.status === 'pending' && receiptData.recharge_id && (
+              <button
+                type="button"
+                onClick={handleCheckRechargeStatus}
+                disabled={checkingStatus}
+                className="auth-button secondary"
+                style={{ width: 'auto', padding: '0 16px', height: '38px', margin: 0, fontSize: '13px', display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+              >
+                <RefreshCwIcon size={14} className={checkingStatus ? 'animate-spin' : ''} />
+                <span>{checkingStatus ? 'Checking...' : 'Check Status'}</span>
+              </button>
+            )}
+            {receiptData.status === 'failed' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setIdempotencyKey(newIdempKey());
+                  setErrorMsg('');
+                  setPinError('');
+                  setStep('confirm');
+                }}
+                className="auth-button secondary"
+                style={{ width: 'auto', padding: '0 16px', height: '38px', margin: 0, fontSize: '13px' }}
+              >
+                Try Again
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => {
-                setStep('number');
-                setSelectedPlan(null);
-                setCustomAmount('');
-                setReceiptData(null);
-              }}
-              className="auth-button secondary"
-              style={{ width: 'auto', padding: '0 18px', height: '38px', margin: 0, fontSize: '13px' }}
-            >
-              New Recharge
-            </button>
-            <button
-              type="button"
-              onClick={() => navigate('/app')}
+              onClick={handleDoneReset}
               className="auth-button"
-              style={{ width: 'auto', padding: '0 20px', height: '38px', margin: 0, fontSize: '13px' }}
+              style={{ width: 'auto', padding: '0 22px', height: '38px', margin: 0, fontSize: '13px' }}
             >
               Done
             </button>
@@ -968,8 +1399,10 @@ const CustomerRechargePage = () => {
         </div>
       )}
       <MpinModal
-        open={showSetMpinModal}
-        initialMode="set"
+        isOpen={showSetMpinModal}
+        mode="set"
+        summaryRows={[{ label: 'Recharge Amount', value: formatINR(selectedPlan ? selectedPlan.amount : customAmount), highlight: true }]}
+        actionLabel="Set MPIN & Continue"
         onClose={() => setShowSetMpinModal(false)}
         onSuccess={(newPin) => {
           setShowSetMpinModal(false);

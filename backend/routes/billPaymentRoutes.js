@@ -9,6 +9,12 @@ router.get('/categories', (req, res) => billPaymentController.getCategories(req,
 // 2. GET /api/bills/billers - List billers for a category
 router.get('/billers', (req, res) => billPaymentController.getBillers(req, res));
 
+// ZuelPay Live BBPS Utility Bill APIs
+router.get('/zuelpay/categories', (req, res) => billPaymentController.getZuelpayCategories(req, res));
+router.get('/zuelpay/lists', (req, res) => billPaymentController.getZuelpayBillers(req, res));
+router.post('/zuelpay/fetch', authMiddleware, (req, res) => billPaymentController.fetchZuelpayBill(req, res));
+router.post('/zuelpay/pay', authMiddleware, (req, res) => billPaymentController.payZuelpayBill(req, res));
+
 // 3. POST /api/bills/fetch - Fetch bill details for consumer number (Protected)
 router.post('/fetch', authMiddleware, (req, res) => billPaymentController.fetchBill(req, res));
 
@@ -17,6 +23,10 @@ router.post('/validate', authMiddleware, (req, res) => billPaymentController.val
 
 // 5. POST /api/bills/payments - Process bill payment (Protected)
 router.post('/payments', authMiddleware, (req, res) => billPaymentController.createPayment(req, res));
+
+// Razorpay Live Gateway for Bill Payments
+router.post('/razorpay/create-order', authMiddleware, (req, res) => billPaymentController.createRazorpayOrder(req, res));
+router.post('/razorpay/verify', authMiddleware, (req, res) => billPaymentController.verifyRazorpayPayment(req, res));
 
 // 6. GET /api/bills/payments/:id - Get payment details by ID or Txn Reference (Protected)
 router.get('/payments/:id', authMiddleware, (req, res) => billPaymentController.getPaymentById(req, res));

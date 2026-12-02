@@ -1,8 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
+import { useAuth } from '../../context/AuthContext';
 import DashboardLayout from '../../components/layout/DashboardLayout';
 import billService from '../../services/billService';
 import walletService from '../../services/walletService';
+import razorpayService from '../../services/razorpayService';
+import openRazorpayCheckout from '../../utils/razorpayCheckout';
+import ZuelpayLiveBbpsPanel from '../../components/ZuelpayLiveBbpsPanel';
 import { ALL_INDIAN_STATES, buildAllDistrictsForCategory } from '../../data/indianLocations';
 import {
   ReceiptIcon,
@@ -317,7 +321,8 @@ const CustomerBillsPage = () => {
   const [fetchError, setFetchError] = useState('');
 
   // Payment Configuration
-  const [paymentMode, setPaymentMode] = useState('DEMO'); // 'DEMO' | 'WALLET'
+  const { user } = useAuth();
+  const [paymentMode, setPaymentMode] = useState('DEMO'); // 'DEMO' | 'WALLET' | 'RAZORPAY'
   const [paymentPin, setPaymentPin] = useState('1234');
   const [saveAsFavorite, setSaveAsFavorite] = useState(false);
   const [favoriteNickname, setFavoriteNickname] = useState('');
@@ -773,18 +778,56 @@ const CustomerBillsPage = () => {
       // 2. Generate client-side idempotency key for network resilience
       const idempotencyKey = `bp-client-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
 
-      // 3. Execute Payment Request
-      const paymentPayload = {
-        fetchReferenceId: fetchedBill.fetchReferenceId,
-        billerId: selectedBiller.id,
-        consumerNumber: consumerNumber.trim(),
-        amount: fetchedBill.billAmount,
-        paymentMode: paymentMode,
-        paymentPin: paymentMode === 'WALLET' ? paymentPin : undefined,
-        idempotencyKey
-      };
+      // 3. Execute Payment Request (Razorpay Live Gateway OR Demo/Wallet)
+      let res;
+      if (paymentMode === 'RAZORPAY') {
+        const orderRes = await razorpayService.createBillOrder({
+          fetchReferenceId: fetchedBill.fetchReferenceId,
+          billerId: selectedBiller.id,
+          consumerNumber: consumerNumber.trim(),
+          amount: fetchedBill.billAmount
+        });
+        const orderData = orderRes?.data;
+        if (!orderData?.orderId || !orderData?.keyId) {
+          throw new Error(orderRes?.message || 'Unable to initiate Razorpay payment order.');
+        }
 
-      const res = await billService.payBill(paymentPayload);
+        const rzpResp = await openRazorpayCheckout({
+          keyId: orderData.keyId,
+          orderId: orderData.orderId,
+          amountPaise: orderData.amountPaise,
+          currency: orderData.currency || 'INR',
+          name: 'ApnaPay Bill Pay',
+          description: `${selectedBiller.billerName} (${consumerNumber.trim()})`,
+          prefill: {
+            name: user?.fullName || user?.full_name || fetchedBill.customerName || '',
+            email: user?.email || '',
+            contact: user?.phone || ''
+          },
+          notes: { purpose: 'bill_payment', billerId: String(selectedBiller.id) }
+        });
+
+        res = await razorpayService.verifyBillPayment({
+          ...rzpResp,
+          fetchReferenceId: fetchedBill.fetchReferenceId,
+          billerId: selectedBiller.id,
+          consumerNumber: consumerNumber.trim(),
+          amount: fetchedBill.billAmount,
+          idempotencyKey
+        });
+      } else {
+        const paymentPayload = {
+          fetchReferenceId: fetchedBill.fetchReferenceId,
+          billerId: selectedBiller.id,
+          consumerNumber: consumerNumber.trim(),
+          amount: fetchedBill.billAmount,
+          paymentMode: paymentMode,
+          paymentPin: paymentMode === 'WALLET' ? paymentPin : undefined,
+          idempotencyKey
+        };
+
+        res = await billService.payBill(paymentPayload);
+      }
 
       // Haptic vibration feedback on payment success
       if (typeof navigator !== 'undefined' && navigator.vibrate) {
@@ -1122,7 +1165,40 @@ const CustomerBillsPage = () => {
           <HistoryIcon size={16} />
           <span>Payment History</span>
         </button>
+
+        <button
+          onClick={() => setActiveTab('zuelpay')}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '10px 20px',
+            borderRadius: '10px',
+            background: activeTab === 'zuelpay' ? 'linear-gradient(90deg, #087BFF 0%, #00A8FF 100%)' : '#0B1B32',
+            border: activeTab === 'zuelpay' ? 'none' : '1px solid #17385D',
+            color: activeTab === 'zuelpay' ? '#FFFFFF' : '#A9BDD7',
+            fontWeight: activeTab === 'zuelpay' ? '700' : '500',
+            cursor: 'pointer',
+            fontSize: '13px',
+            boxShadow: activeTab === 'zuelpay' ? '0 4px 14px rgba(8, 123, 255, 0.35)' : 'none',
+            transition: 'all 0.22s ease'
+          }}
+        >
+          <ZapIcon size={16} />
+          <span>Live BBPS (ZuelPay)</span>
+        </button>
       </div>
+
+      {activeTab === 'zuelpay' && (
+        <ZuelpayLiveBbpsPanel
+          walletBalance={walletBalance}
+          onWalletUpdated={() => {
+            walletService.getBalance()
+              .then((r) => setWalletBalance(parseFloat(r?.data?.availableBalance ?? r?.data?.balance ?? 0) || 0))
+              .catch(() => {});
+          }}
+        />
+      )}
 
       {/* ================= TAB 1: PAY NEW BILL ================= */}
       {activeTab === 'pay' && (
@@ -1934,6 +2010,30 @@ const CustomerBillsPage = () => {
                       </div>
                       <div style={{ fontSize: '12px', color: '#A9BDD7', marginTop: '6px' }}>
                         Deducts ₹{fetchedBill.billAmount} from wallet ({formatINR(walletBalance || 0)} available) with double-entry ledger entry.
+                      </div>
+                    </div>
+
+                    {/* RAZORPAY Live Gateway */}
+                    <div
+                      onClick={() => setPaymentMode('RAZORPAY')}
+                      style={{
+                        background: paymentMode === 'RAZORPAY' ? 'rgba(0, 213, 255, 0.14)' : '#071426',
+                        border: paymentMode === 'RAZORPAY' ? '2px solid #00D5FF' : '1px solid #17385D',
+                        borderRadius: '10px',
+                        padding: '14px',
+                        cursor: 'pointer',
+                        transition: 'all 0.2s'
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <CreditCardIcon size={18} style={{ color: '#00D5FF' }} />
+                          <span style={{ fontSize: '13px', fontWeight: '700', color: '#FFFFFF' }}>Razorpay Gateway</span>
+                        </div>
+                        <span className="sidebar-badge green">LIVE PAY</span>
+                      </div>
+                      <div style={{ fontSize: '12px', color: '#A9BDD7', marginTop: '6px' }}>
+                        Pay ₹{fetchedBill.billAmount} via UPI, Debit/Credit Card or NetBanking using Razorpay Checkout.
                       </div>
                     </div>
                   </div>

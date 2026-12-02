@@ -67,6 +67,27 @@ const billService = {
   deleteFavorite: async (id) => {
     const res = await api.delete(`/bills/favorites/${id}`);
     return res.data;
+  },
+
+  // 11. ZuelPay Live BBPS Utility Bill APIs
+  getZuelpayCategories: async () => {
+    const res = await api.get('/bills/zuelpay/categories');
+    return res.data;
+  },
+
+  getZuelpayBillers: async (type = 'ELECTRICITY') => {
+    const res = await api.get('/bills/zuelpay/lists', { params: { type } });
+    return res.data;
+  },
+
+  fetchZuelpayBill: async (payload) => {
+    const res = await api.post('/bills/zuelpay/fetch', payload);
+    return res.data;
+  },
+
+  payZuelpayBill: async (payload) => {
+    const res = await api.post('/bills/zuelpay/pay', payload);
+    return res.data;
   }
 };
 

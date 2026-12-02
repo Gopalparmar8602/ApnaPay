@@ -7,19 +7,6 @@ const authMiddleware = (req, res, next) => {
         const authHeader = req.headers.authorization;
 
         if (!authHeader || !authHeader.startsWith('Bearer ')) {
-            // In development or local preview, gracefully fallback to default user session
-            if (process.env.NODE_ENV !== 'production') {
-                req.user = {
-                    userId: 1,
-                    id: 1,
-                    role: 'customer',
-                    email: 'user@apnapay.com',
-                    phone: '+91 98765 00001',
-                    full_name: 'Rohit Sharma',
-                    isDemoFallback: true
-                };
-                return next();
-            }
             return res.status(401).json({
                 success: false,
                 message: 'Authentication token is required.'
@@ -31,25 +18,13 @@ const authMiddleware = (req, res, next) => {
 
         // Check token
         if (!token) {
-            if (process.env.NODE_ENV !== 'production') {
-                req.user = {
-                    userId: 1,
-                    id: 1,
-                    role: 'customer',
-                    email: 'user@apnapay.com',
-                    phone: '+91 98765 00001',
-                    full_name: 'Rohit Sharma',
-                    isDemoFallback: true
-                };
-                return next();
-            }
             return res.status(401).json({
                 success: false,
                 message: 'Invalid authentication token.'
             });
         }
 
-        // Verify JWT token with user secret or admin secret fallback
+        // Verify JWT token with user secret or admin secret
         let decoded;
         const userSecret = process.env.JWT_SECRET || 'apnapay_access_secret_key_2026';
         const adminSecret = process.env.ADMIN_JWT_SECRET || 'ApnaPay_Admin_Access_Secret_Change_This_2026';
@@ -59,28 +34,17 @@ const authMiddleware = (req, res, next) => {
         } catch (verifyErr) {
             try {
                 decoded = jwt.verify(token, adminSecret);
-            } catch (_) {
-                // If token verify fails in development/demo, decode payload or fallback gracefully
-                const unverified = jwt.decode(token);
-                if (unverified && (unverified.userId || unverified.id || unverified.adminId)) {
-                    decoded = unverified;
-                } else if (process.env.NODE_ENV !== 'production') {
-                    req.user = {
-                        userId: 1,
-                        id: 1,
-                        role: 'customer',
-                        email: 'user@apnapay.com',
-                        phone: '+91 98765 00001',
-                        full_name: 'Rohit Sharma',
-                        isDemoFallback: true
-                    };
-                    return next();
-                } else {
+            } catch (adminVerifyErr) {
+                if (verifyErr.name === 'TokenExpiredError' || adminVerifyErr.name === 'TokenExpiredError') {
                     return res.status(401).json({
                         success: false,
-                        message: 'Invalid authentication token.'
+                        message: 'Authentication token has expired.'
                     });
                 }
+                return res.status(401).json({
+                    success: false,
+                    message: 'Invalid authentication token.'
+                });
             }
         }
 

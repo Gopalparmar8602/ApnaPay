@@ -26,4 +26,10 @@ router.delete("/payment-methods/:id", authMiddleware, paymentController.deletePa
 // PAYMENT WEBHOOK API (Public webhook from external payment provider)
 router.post("/webhooks/payment-provider", paymentController.receivePaymentWebhook);
 
+// RAZORPAY LIVE GATEWAY APIs
+router.get("/razorpay/config", authMiddleware, paymentController.getRazorpayConfig);
+router.post("/razorpay/create-order", authMiddleware, paymentController.createRazorpayOrder);
+router.post("/razorpay/verify", authMiddleware, paymentController.verifyRazorpayPayment);
+router.post("/razorpay/webhook", paymentController.handleRazorpayWebhook);
+
 module.exports = router;

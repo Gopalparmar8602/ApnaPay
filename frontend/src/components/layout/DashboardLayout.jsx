@@ -120,6 +120,62 @@ const DashboardLayout = ({
       badgeColor: 'green'
     },
     {
+      to: '/app/credit-score',
+      label: 'Credit Score',
+      icon: SparklesIcon,
+      badge: 'CIBIL',
+      badgeColor: 'blue'
+    },
+    {
+      to: '/app/giftcards',
+      label: 'Gift Cards',
+      icon: GridIcon,
+      badge: 'VOUCHER',
+      badgeColor: 'blue'
+    },
+    {
+      to: '/app/travel',
+      label: 'Travel & Bus',
+      icon: LayersIcon,
+      badge: 'BOOK',
+      badgeColor: 'green'
+    },
+    {
+      to: '/app/credit-cards',
+      label: 'Credit Cards',
+      icon: CreditCardIcon,
+      badge: 'CC PAY',
+      badgeColor: 'blue'
+    },
+    {
+      to: '/app/virtual-account',
+      label: 'Virtual Account',
+      icon: BankIcon,
+      badge: 'E-COL',
+      badgeColor: 'green'
+    },
+    {
+      to: '/app/challan',
+      label: 'Traffic Challan',
+      icon: ReceiptIcon,
+      badge: 'RC/PAY',
+      badgeColor: 'blue'
+    },
+    {
+      to: '/app/digigold',
+      label: 'Digital Gold',
+      icon: SparklesIcon,
+      badge: '24K',
+      badgeColor: 'green'
+    },
+    {
+      to: '/app/verification',
+      label: 'Instant KYC',
+      icon: ShieldCheckIcon,
+      badge: 'VERIFY',
+      badgeColor: 'blue'
+    },
+    {
       to: '/app/land',
       label: 'Digital Land',
       icon: LayersIcon,
@@ -153,6 +209,13 @@ const DashboardLayout = ({
   const searchableServices = [
     { title: 'Mobile Recharge', path: '/app/recharge', desc: 'Prepaid & postpaid plans across Jio, Airtel, Vi, BSNL' },
     { title: 'SIP & Wealth', path: '/app/sip', desc: 'Micro SIP plans starting from ₹10/day & mutual funds' },
+    { title: 'Credit Score & CIBIL', path: '/app/credit-score', desc: 'Check your Experian / CIBIL credit report using PAN' },
+    { title: 'Flights & Bus Booking', path: '/app/travel', desc: 'Book domestic/international flights and bus tickets' },
+    { title: 'Credit Card Hub', path: '/app/credit-cards', desc: 'Credit card bill payment & CC to Bank IMPS/NEFT payouts' },
+    { title: 'Virtual Account & UTR', path: '/app/virtual-account', desc: 'E-collection virtual bank account & UPI QR wallet credit' },
+    { title: 'Traffic E-Challan & RC', path: '/app/challan', desc: 'Check vehicle RC details, traffic challans & pay fines' },
+    { title: '24K Digital Gold', path: '/app/digigold', desc: 'Buy, calculate live rate & sell 24K Digital Gold to bank' },
+    { title: 'KYC & Verification Suite', path: '/app/verification', desc: 'Verify PAN, Aadhaar OTP, Bank, UPI, GSTIN, Voter, DL, Passport, FASTag' },
     { title: 'Dispute & Refunds', path: '/app/disputes', desc: '24-hour grievance SLA, track disputes & refunds' },
     { title: 'KYC Verification', path: '/app/kyc', desc: 'RBI compliant identity, PAN, Aadhaar & video KYC' },
     { title: 'Wallet & Ledger', path: '/app/wallet', desc: 'Add money, view escrow ledger balance' },
@@ -172,14 +235,14 @@ const DashboardLayout = ({
     : [];
 
   const getInitials = (name) => {
-    if (!name) return 'RP';
+    if (!name) return 'AP';
     const parts = name.trim().split(' ').filter(Boolean);
     if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
     return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
   };
 
-  const displayName = user?.full_name || 'Rohit Sharma';
-  const displayEmail = user?.email || 'rohit@example.com';
+  const displayName = user?.full_name || user?.fullName || user?.name || 'ApnaPay User';
+  const displayEmail = user?.email || (user?.phone ? `+91 ${String(user.phone).slice(-10)}` : '');
   const initials = getInitials(displayName);
 
   return (

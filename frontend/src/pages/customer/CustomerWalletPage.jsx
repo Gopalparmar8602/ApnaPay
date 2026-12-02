@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
+import { useAuth } from '../../context/AuthContext';
 import DashboardLayout from '../../components/layout/DashboardLayout';
 import {
   WalletIcon,
@@ -23,6 +24,8 @@ import {
 import walletService from '../../services/walletService';
 import bankAccountService from '../../services/bankAccountService';
 import mpinService from '../../services/mpinService';
+import razorpayService from '../../services/razorpayService';
+import openRazorpayCheckout from '../../utils/razorpayCheckout';
 import MpinModal from '../../components/MpinModal';
 import { CopyIcon } from '../../components/Icons';
 import { POPULAR_INDIAN_BANKS, ALL_INDIAN_BANKS } from '../../data/indianBanks';
@@ -76,6 +79,8 @@ const buildQrMatrix = (payload) => {
 
 const CustomerWalletPage = () => {
   const navigate = useNavigate();
+  const location = useLocation();
+  const { user } = useAuth();
 
   // State: Data
   const [overview, setOverview] = useState(null);
@@ -99,7 +104,7 @@ const CustomerWalletPage = () => {
   const [showAddMoneyModal, setShowAddMoneyModal] = useState(false);
   const [addStep, setAddStep] = useState('form');
   const [addAmount, setAddAmount] = useState('1000');
-  const [paymentMethod, setPaymentMethod] = useState('UPI');
+  const [paymentMethod, setPaymentMethod] = useState('Razorpay');
   const [addSourceDetail, setAddSourceDetail] = useState('');
   const [isAddingMoney, setIsAddingMoney] = useState(false);
   const [addPin, setAddPin] = useState('');
@@ -238,6 +243,18 @@ const CustomerWalletPage = () => {
   useEffect(() => {
     loadLedger(ledgerPage, ledgerType);
   }, [ledgerPage, ledgerType]);
+
+  useEffect(() => {
+    if (location.state?.openAddMoney) {
+      if (location.state.presetAmount) {
+        setAddAmount(String(location.state.presetAmount));
+      }
+      setPaymentMethod('Razorpay');
+      setAddStep('form');
+      setAddError('');
+      setShowAddMoneyModal(true);
+    }
+  }, [location.state]);
 
   // Lock background page scroll while any wallet modal is open
   useEffect(() => {
@@ -388,7 +405,68 @@ const CustomerWalletPage = () => {
     }
   };
 
+  const executeRazorpayAddMoney = async () => {
+    const amt = parseFloat(addAmount);
+    setAddError('');
+    setIsAddingMoney(true);
+    try {
+      const orderRes = await razorpayService.createWalletOrder(amt, 'Razorpay');
+      const orderData = orderRes?.data;
+      if (!orderData?.orderId || !orderData?.keyId) {
+        throw new Error(orderRes?.message || 'Unable to initiate Razorpay checkout.');
+      }
+
+      const rzpResponse = await openRazorpayCheckout({
+        keyId: orderData.keyId,
+        orderId: orderData.orderId,
+        amountPaise: orderData.amountPaise,
+        currency: orderData.currency || 'INR',
+        name: 'ApnaPay Wallet',
+        description: `Add ₹${amt.toLocaleString('en-IN')} to ApnaPay Wallet`,
+        prefill: {
+          name: user?.fullName || user?.full_name || overview?.fullName || '',
+          email: user?.email || '',
+          contact: user?.phone || ''
+        },
+        notes: { purpose: 'wallet_topup' }
+      });
+
+      const verifyRes = await razorpayService.verifyWalletTopup(rzpResponse);
+      if (verifyRes?.success) {
+        setAddReceipt(verifyRes.data || {
+          addedAmount: amt,
+          paymentMethod: 'Razorpay',
+          sourceLabel: 'Razorpay Live Gateway',
+          availableBalance: (parseFloat(overview?.availableBalance ?? 0) + amt),
+          referenceNumber: rzpResponse.razorpay_order_id,
+          utrNumber: rzpResponse.razorpay_payment_id
+        });
+        setAddStep('receipt');
+        setFeedback({
+          type: 'success',
+          text: verifyRes.message || `₹${amt.toLocaleString('en-IN')} successfully added via Razorpay!`
+        });
+        handleRefreshAll();
+      } else {
+        setAddError(verifyRes?.message || 'Razorpay payment verification failed.');
+      }
+    } catch (err) {
+      if (err?.cancelled) {
+        setAddError('Payment cancelled. You can retry anytime.');
+      } else {
+        setAddError(err?.response?.data?.message || err?.message || 'Razorpay payment failed. Please try again.');
+      }
+    } finally {
+      setIsAddingMoney(false);
+    }
+  };
+
   const handleAddMoneyConfirm = async () => {
+    if (paymentMethod === 'Razorpay') {
+      await executeRazorpayAddMoney();
+      return;
+    }
+
     if (!mpinSet) {
       setMpinModal({
         open: true,
@@ -1302,6 +1380,39 @@ const CustomerWalletPage = () => {
                   <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#CFDFEE', marginBottom: '6px' }}>
                     Funding Source
                   </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPaymentMethod('Razorpay');
+                      setAddSourceDetail('UPI / Cards / NetBanking');
+                    }}
+                    style={{
+                      width: '100%',
+                      marginBottom: '8px',
+                      background: paymentMethod === 'Razorpay' ? 'rgba(0, 213, 255, 0.16)' : '#071529',
+                      border: `1.5px solid ${paymentMethod === 'Razorpay' ? '#00D5FF' : '#17385D'}`,
+                      color: '#FFFFFF',
+                      padding: '11px 12px',
+                      borderRadius: '10px',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      textAlign: 'left'
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontSize: '12.5px', fontWeight: '800', color: paymentMethod === 'Razorpay' ? '#00D5FF' : '#FFFFFF' }}>
+                        Razorpay Payment Gateway
+                      </div>
+                      <div style={{ fontSize: '11px', color: '#8BA0BD', marginTop: '2px' }}>
+                        UPI (GPay / PhonePe / Paytm), Cards &amp; NetBanking
+                      </div>
+                    </div>
+                    <span style={{ fontSize: '10px', fontWeight: '800', padding: '3px 8px', borderRadius: '6px', background: 'rgba(16, 185, 129, 0.18)', color: '#10B981' }}>
+                      LIVE
+                    </span>
+                  </button>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
                     {[
                       { id: 'UPI', label: 'Bharat UPI' },
@@ -1458,7 +1569,11 @@ const CustomerWalletPage = () => {
                   </div>
                 </div>
 
-                {mpinSet ? (
+                {paymentMethod === 'Razorpay' ? (
+                  <div style={{ marginBottom: '14px', padding: '11px 12px', borderRadius: '10px', background: 'rgba(0, 213, 255, 0.08)', border: '1px solid rgba(0, 213, 255, 0.25)', fontSize: '12px', color: '#BAE6FD', lineHeight: '1.45' }}>
+                    <strong>Razorpay Secure Checkout:</strong> Click below to pay securely using UPI, Debit/Credit Card, or NetBanking. Your wallet will be credited immediately upon verification.
+                  </div>
+                ) : mpinSet ? (
                   <div style={{ marginBottom: '14px' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
                       <label style={{ fontSize: '12px', fontWeight: '700', color: '#CFDFEE' }}>
@@ -1535,19 +1650,21 @@ const CustomerWalletPage = () => {
                   <button
                     type="button"
                     onClick={handleAddMoneyConfirm}
-                    disabled={isAddingMoney || mpinLockSeconds > 0}
+                    disabled={isAddingMoney || (paymentMethod !== 'Razorpay' && mpinLockSeconds > 0)}
                     className="auth-button primary"
                     style={{
                       flex: 2,
                       height: '44px',
                       margin: 0,
                       fontWeight: '800',
-                      background: mpinLockSeconds > 0 ? '#1E293B' : 'linear-gradient(135deg, #00D5FF 0%, #0077FF 100%)',
-                      color: mpinLockSeconds > 0 ? '#64748B' : '#050D1B'
+                      background: paymentMethod !== 'Razorpay' && mpinLockSeconds > 0 ? '#1E293B' : 'linear-gradient(135deg, #00D5FF 0%, #0077FF 100%)',
+                      color: paymentMethod !== 'Razorpay' && mpinLockSeconds > 0 ? '#64748B' : '#050D1B'
                     }}
                   >
                     {isAddingMoney ? (
                       <RefreshCwIcon size={18} className="animate-spin" />
+                    ) : paymentMethod === 'Razorpay' ? (
+                      `Pay ${formatINR(addAmount)} via Razorpay →`
                     ) : mpinLockSeconds > 0 ? (
                       `Locked (${formatLockCountdown(mpinLockSeconds)})`
                     ) : mpinSet ? (

@@ -43,6 +43,8 @@ import {
   HelpCircleIcon,
   ShareIcon,
   DownloadIcon,
+  UploadIcon,
+  FlashlightIcon,
   MapPinIcon,
   ArrowLeftIcon
 } from '../../components/Icons';
@@ -1627,6 +1629,14 @@ const CustomerDashboardOverview = () => {
             { id: 'txns', title: 'Transaction History', desc: 'Audit statements & receipts', icon: HistoryIcon, path: '/app/transactions', color: '#818CF8' },
             { id: 'land', title: 'Digital Land', desc: 'Fractional land parcel units', icon: LayersIcon, path: '/app/land', color: '#A855F7' },
             { id: 'sip', title: 'SIP & Wealth', desc: 'Systematic investment plans', icon: TrendingUpIcon, path: '/app/sip', color: '#34D399' },
+            { id: 'credit_score', title: 'Credit Score', desc: 'CIBIL & Experian credit report', icon: ShieldCheckIcon, path: '/app/credit-score', color: '#00D5FF' },
+            { id: 'giftcards', title: 'Gift Cards', desc: 'Instant brand e-vouchers', icon: SparklesIcon, path: '/app/giftcards', color: '#F59E0B' },
+            { id: 'travel', title: 'Flights & Bus', desc: 'Live travel & ticket booking', icon: MapPinIcon, path: '/app/travel', color: '#06B6D4' },
+            { id: 'credit_cards', title: 'Credit Cards', desc: 'CC Bill Pay & CC to Bank', icon: CreditCardIcon, path: '/app/credit-cards', color: '#818CF8' },
+            { id: 'virtual_account', title: 'Virtual Account', desc: 'E-Collection & UTR Credit', icon: LandmarkIcon, path: '/app/virtual-account', color: '#10B981' },
+            { id: 'challan', title: 'Traffic Challan', desc: 'Vehicle RC & Fine Pay', icon: ReceiptIcon, path: '/app/challan', color: '#F59E0B' },
+            { id: 'digigold', title: 'Digital Gold', desc: 'Buy & Sell 24K Gold', icon: SparklesIcon, path: '/app/digigold', color: '#EAB308' },
+            { id: 'verification', title: 'KYC Verify', desc: 'PAN, Bank, UPI, GSTIN', icon: ShieldCheckIcon, path: '/app/verification', color: '#06B6D4' },
             { id: 'refunds', title: 'Refund & Disputes', desc: 'Track payment inquiries', icon: ShieldCheckIcon, path: '/app/disputes', color: '#FB7185' },
             { id: 'profile', title: 'Profile & KYC', desc: 'Security, limits and settings', icon: UserIcon, path: '/app/profile', color: '#94A3B8' }
           ].map((srv) => {
@@ -3023,7 +3033,7 @@ const CustomerDashboardOverview = () => {
                   style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px', background: 'transparent', border: 'none', cursor: 'pointer', color: '#FFFFFF' }}
                 >
                   <div style={{ width: '44px', height: '44px', borderRadius: '50%', background: '#0B1B32', border: '1px solid #1E3A5F', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#00D5FF' }}>
-                    <DownloadIcon size={18} style={{ transform: 'rotate(180deg)' }} />
+                    <UploadIcon size={18} />
                   </div>
                   <span style={{ fontSize: '11.5px', fontWeight: '600', color: '#A9BDD7' }}>Upload QR</span>
                 </button>
@@ -3034,7 +3044,7 @@ const CustomerDashboardOverview = () => {
                   style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px', background: 'transparent', border: 'none', cursor: 'pointer', color: '#FFFFFF' }}
                 >
                   <div style={{ width: '44px', height: '44px', borderRadius: '50%', background: torchOn ? 'rgba(245, 158, 11, 0.2)' : '#0B1B32', border: `1px solid ${torchOn ? '#F59E0B' : '#1E3A5F'}`, display: 'flex', alignItems: 'center', justifyContent: 'center', color: torchOn ? '#F59E0B' : '#00D5FF' }}>
-                    <ZapIcon size={18} />
+                    <FlashlightIcon size={18} />
                   </div>
                   <span style={{ fontSize: '11.5px', fontWeight: '600', color: torchOn ? '#F59E0B' : '#A9BDD7' }}>Torch</span>
                 </button>
@@ -3065,12 +3075,12 @@ const CustomerDashboardOverview = () => {
                 />
               </div>
 
-              {/* Quick Amount Presets */}
+              {/* Quick Amount Presets + Custom Amount */}
               <div style={{ marginTop: '12px' }}>
                 <label style={{ fontSize: '12px', color: '#A9BDD7', fontWeight: '600', display: 'block', marginBottom: '6px' }}>
-                  Transfer Amount
+                  Transfer Amount (₹)
                 </label>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px', marginBottom: '8px' }}>
                   {['100', '250', '500', '1000'].map((amt) => (
                     <button
                       key={amt}
@@ -3091,6 +3101,27 @@ const CustomerDashboardOverview = () => {
                     </button>
                   ))}
                 </div>
+                <input
+                  type="number"
+                  min="1"
+                  max="100000"
+                  placeholder="Or enter custom amount (₹)"
+                  value={quickAmount}
+                  onChange={(e) => setQuickAmount(e.target.value)}
+                  style={{
+                    width: '100%',
+                    height: '38px',
+                    background: '#0B1B32',
+                    border: '1px solid #1E3A5F',
+                    borderRadius: '8px',
+                    padding: '0 12px',
+                    color: '#FFFFFF',
+                    fontSize: '13px',
+                    fontWeight: '700',
+                    outline: 'none',
+                    boxSizing: 'border-box'
+                  }}
+                />
               </div>
             </div>
 
@@ -3106,15 +3137,25 @@ const CustomerDashboardOverview = () => {
               <button
                 type="button"
                 onClick={() => {
+                  const cleanedPayee = scanUpiInput.trim();
+                  const amtNum = parseFloat(quickAmount);
+                  if (!cleanedPayee) {
+                    setCameraError('Please enter a 10-digit mobile number or UPI ID.');
+                    return;
+                  }
+                  if (!amtNum || Number.isNaN(amtNum) || amtNum < 1) {
+                    setCameraError('Please enter a valid transfer amount (minimum ₹1).');
+                    return;
+                  }
                   setScanPayModalOpen(false);
                   navigate('/app/transfers', {
-                    state: { payee: scanUpiInput, amount: quickAmount }
+                    state: { payee: cleanedPayee, amount: String(amtNum) }
                   });
                 }}
                 className="auth-button"
                 style={{ width: 'auto', padding: '0 20px', height: '38px', fontSize: '13px', margin: 0 }}
               >
-                Proceed to Pay ₹{quickAmount} →
+                Proceed to Pay ₹{quickAmount || 0} →
               </button>
             </div>
           </div>
@@ -3419,7 +3460,7 @@ const CustomerDashboardOverview = () => {
                 type="button"
                 onClick={() => {
                   setAddMoneyModalOpen(false);
-                  navigate('/app/wallet');
+                  navigate('/app/wallet', { state: { openAddMoney: true, presetAmount: quickAmount } });
                 }}
                 className="auth-button"
                 style={{

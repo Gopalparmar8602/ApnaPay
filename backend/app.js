@@ -32,6 +32,16 @@ const billPaymentRoutes = require('./routes/billPaymentRoutes');
 const rechargeRoutes = require('./routes/rechargeRoutes');
 const sipRoutes = require('./routes/sipRoutes');
 const landRoutes = require('./routes/landRoutes');
+const creditScoreRoutes = require('./routes/creditScoreRoutes');
+const payoutRoutes = require('./routes/payoutRoutes');
+const giftCardRoutes = require('./routes/giftCardRoutes');
+const travelRoutes = require('./routes/travelRoutes');
+const creditCardServicesRoutes = require('./routes/creditCardServicesRoutes');
+const virtualAccountRoutes = require('./routes/virtualAccountRoutes');
+const challanRoutes = require('./routes/challanRoutes');
+const digigoldRoutes = require('./routes/digigoldRoutes');
+const verificationRoutes = require('./routes/verificationRoutes');
+const zuelpayWebhookController = require('./controllers/zuelpayWebhookController');
 
 // Notifications
 const notificationRoutes = require('./routes/notificationRoutes');
@@ -111,8 +121,18 @@ app.use(['/api/transactions', '/api/v1/transactions', '/transactions'], transact
 // Digital Land Routes - mounted at /api/land, /api/v1/land and /land
 app.use(['/api/land', '/api/v1/land', '/land'], landRoutes);
 
-// SIP & Recharges
+// SIP, Credit Score, Payouts, Gift Cards, Travel, Credit Card Services, Virtual Account, Recharges & Unified ZuelPay Webhook
 app.use(['/sip', '/api/sip', '/api/v1/sip'], sipRoutes);
+app.use(['/credit-score', '/api/credit-score', '/api/v1/credit-score'], creditScoreRoutes);
+app.use(['/payout', '/api/payout', '/api/v1/payout'], payoutRoutes);
+app.use(['/giftcards', '/api/giftcards', '/api/v1/giftcards'], giftCardRoutes);
+app.use(['/travel', '/api/travel', '/api/v1/travel'], travelRoutes);
+app.use(['/credit-card', '/api/credit-card', '/api/v1/credit-card'], creditCardServicesRoutes);
+app.use(['/virtual-account', '/api/virtual-account', '/api/v1/virtual-account'], virtualAccountRoutes);
+app.use(['/challan', '/api/challan', '/api/v1/challan'], challanRoutes);
+app.use(['/digigold', '/api/digigold', '/api/v1/digigold'], digigoldRoutes);
+app.use(['/verification', '/api/verification', '/api/v1/verification'], verificationRoutes);
+app.post(['/zuelpay/webhook', '/api/zuelpay/webhook', '/api/v1/zuelpay/webhook'], zuelpayWebhookController.handleUnifiedZuelpayWebhook);
 app.use(['/wealth', '/api/wealth', '/api/v1/wealth', '/partners', '/api/partners', '/api/v1/partners'], adminRoutes);
 app.use(['/recharge', '/api/recharge', '/api/v1/recharge'], rechargeRoutes);
 

@@ -3,6 +3,7 @@ const db = require("../config/db");
 const { verifyUserMpin } = require("../services/mpinService");
 const mfProvider = require("../services/mfProviderService");
 const NotificationService = require("../services/notificationService");
+const razorpayService = require("../services/razorpayService");
 
 // =====================================
 // HELPER FUNCTIONS
@@ -814,6 +815,24 @@ exports.createSIP = async (req, res) => {
                 `UPDATE wallets SET available_balance = available_balance - ? WHERE id = ?`,
                 [amount, wRows[0].id]
             );
+        } else if (payment_source === "razorpay") {
+            const verified = await razorpayService.verifyAndLockOrder({
+                userId,
+                razorpay_order_id: req.body.razorpay_order_id,
+                razorpay_payment_id: req.body.razorpay_payment_id,
+                razorpay_signature: req.body.razorpay_signature,
+                expectedPurpose: "sip",
+                connection
+            });
+            await razorpayService.recordGatewayPayment({
+                connection,
+                userId,
+                amount,
+                currency: verified.order.currency || "INR",
+                paymentMethod: verified.order.payment_method_used || "razorpay",
+                providerReference: req.body.razorpay_payment_id,
+                description: `SIP First Installment: ${products[0].product_name}`
+            });
         }
 
         // Create SIP plan
@@ -1643,6 +1662,24 @@ exports.createOneTimeInvestment = async (req, res) => {
                 return res.status(400).json({ success: false, message: "Insufficient wallet balance." });
             }
             await connection.execute(`UPDATE wallets SET available_balance = available_balance - ? WHERE id = ?`, [investmentAmount, wRows[0].id]);
+        } else if (payment_source === "razorpay") {
+            const verified = await razorpayService.verifyAndLockOrder({
+                userId,
+                razorpay_order_id: req.body.razorpay_order_id,
+                razorpay_payment_id: req.body.razorpay_payment_id,
+                razorpay_signature: req.body.razorpay_signature,
+                expectedPurpose: "sip",
+                connection
+            });
+            await razorpayService.recordGatewayPayment({
+                connection,
+                userId,
+                amount: investmentAmount,
+                currency: verified.order.currency || "INR",
+                paymentMethod: verified.order.payment_method_used || "razorpay",
+                providerReference: req.body.razorpay_payment_id,
+                description: `Mutual Fund Lumpsum: ${products[0].product_name}`
+            });
         }
 
         const orderReference = makeReference("LMP");
@@ -2044,6 +2081,67 @@ exports.getAdminIntegrationInfo = async (req, res) => {
         });
     } catch (error) {
         return res.status(500).json({ success: false, message: "Unable to fetch integration telemetry" });
+    }
+};
+
+// =====================================
+// 21. CREATE RAZORPAY ORDER FOR SIP / LUMPSUM
+// =====================================
+exports.createRazorpayOrder = async (req, res) => {
+    try {
+        await ensureSipSchema();
+        const userId = Number(req.user?.userId || req.user?.id);
+        if (!Number.isSafeInteger(userId) || userId <= 0) {
+            return res.status(401).json({ success: false, message: "Unauthorized access." });
+        }
+
+        const productId = Number(req.body?.product_id);
+        const amount = Number(req.body?.amount);
+        if (!Number.isSafeInteger(productId) || productId <= 0 || !Number.isFinite(amount) || amount < 1) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid product_id and amount (minimum ₹1) are required."
+            });
+        }
+
+        const [products] = await db.execute(
+            `SELECT id, product_name, minimum_investment FROM sip_products WHERE id = ? AND status = 'active'`,
+            [productId]
+        );
+        if (!products.length) {
+            return res.status(404).json({ success: false, message: "Mutual fund scheme not found or inactive." });
+        }
+        if (amount < Number(products[0].minimum_investment || 100)) {
+            return res.status(400).json({
+                success: false,
+                message: `Minimum investment is ₹${products[0].minimum_investment}`
+            });
+        }
+
+        const order = await razorpayService.createOrder({
+            userId,
+            amountInRupees: amount,
+            currency: "INR",
+            purpose: "sip",
+            receiptPrefix: "SIP",
+            notes: {
+                product_id: String(productId),
+                product_name: products[0].product_name
+            },
+            metadata: { product_id: productId }
+        });
+
+        return res.status(201).json({
+            success: true,
+            message: "Razorpay SIP order created.",
+            data: order
+        });
+    } catch (error) {
+        console.error("Create SIP Razorpay Order Error:", error);
+        return res.status(error.status || 500).json({
+            success: false,
+            message: error.message || "Unable to create Razorpay SIP payment order."
+        });
     }
 };
 

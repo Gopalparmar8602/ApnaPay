@@ -3,8 +3,37 @@ import adminAuthService from '../services/adminAuthService';
 
 const AdminAuthContext = createContext(null);
 
+const isTokenValid = (jwtToken) => {
+  if (!jwtToken || typeof jwtToken !== 'string') return false;
+  try {
+    const parts = jwtToken.split('.');
+    if (parts.length !== 3) return false;
+    const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
+    if (!payload.exp) return false;
+    return payload.exp * 1000 > Date.now() + 10000;
+  } catch {
+    return false;
+  }
+};
+
 export const AdminAuthProvider = ({ children }) => {
+  const [adminToken, setAdminToken] = useState(() => {
+    const saved = localStorage.getItem('apnapay_admin_token');
+    return isTokenValid(saved) ? saved : null;
+  });
+  const [adminRefreshToken, setAdminRefreshToken] = useState(() => {
+    const saved = localStorage.getItem('apnapay_admin_refresh_token');
+    return isTokenValid(saved) ? saved : null;
+  });
   const [admin, setAdmin] = useState(() => {
+    const t = localStorage.getItem('apnapay_admin_token');
+    const rt = localStorage.getItem('apnapay_admin_refresh_token');
+    if (!isTokenValid(t) && !isTokenValid(rt)) {
+      localStorage.removeItem('apnapay_admin_token');
+      localStorage.removeItem('apnapay_admin_refresh_token');
+      localStorage.removeItem('apnapay_admin_user');
+      return null;
+    }
     try {
       const saved = localStorage.getItem('apnapay_admin_user');
       return saved ? JSON.parse(saved) : null;
@@ -12,9 +41,6 @@ export const AdminAuthProvider = ({ children }) => {
       return null;
     }
   });
-
-  const [adminToken, setAdminToken] = useState(() => localStorage.getItem('apnapay_admin_token') || null);
-  const [adminRefreshToken, setAdminRefreshToken] = useState(() => localStorage.getItem('apnapay_admin_refresh_token') || null);
   const [isLoadingAdmin, setIsLoadingAdmin] = useState(false);
 
   useEffect(() => {
@@ -111,7 +137,7 @@ export const AdminAuthProvider = ({ children }) => {
     admin,
     adminToken,
     adminRefreshToken,
-    isAdminAuthenticated: Boolean(adminToken && admin),
+    isAdminAuthenticated: Boolean(isTokenValid(adminToken) && admin),
     isLoadingAdmin,
     adminLogin,
     adminVerifyOtpLogin,

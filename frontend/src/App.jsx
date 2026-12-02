@@ -21,6 +21,7 @@ import CustomerTransactionsPage from './pages/customer/CustomerTransactionsPage'
 import CustomerLandPage from './pages/customer/CustomerLandPage';
 import CustomerBillsPage from './pages/customer/CustomerBillsPage';
 import CustomerServicesPage from './pages/customer/CustomerServicesPage';
+import CustomerMoneyTransferPage from './pages/customer/CustomerMoneyTransferPage';
 import DashboardLayout from './components/layout/DashboardLayout';
 
 // Customer Modules (Manshi Additions)
@@ -31,6 +32,14 @@ import UserDisputeCenter from './pages/customer/UserDisputeCenter';
 import RechargeManagement from './pages/RechargeManagement';
 import CustomerRechargePage from './pages/customer/CustomerRechargePage';
 import CustomerSipPage from './pages/customer/CustomerSipPage';
+import CustomerCreditScorePage from './pages/customer/CustomerCreditScorePage';
+import CustomerGiftCardsPage from './pages/customer/CustomerGiftCardsPage';
+import CustomerTravelPage from './pages/customer/CustomerTravelPage';
+import CustomerCreditCardPage from './pages/customer/CustomerCreditCardPage';
+import CustomerVirtualAccountPage from './pages/customer/CustomerVirtualAccountPage';
+import CustomerChallanPage from './pages/customer/CustomerChallanPage';
+import CustomerDigiGoldPage from './pages/customer/CustomerDigiGoldPage';
+import CustomerVerificationPage from './pages/customer/CustomerVerificationPage';
 import SipManagement from './pages/SipManagement';
 import QrManagement from './pages/QrManagement';
 import Dashboard from './pages/Dashboard';
@@ -214,10 +223,14 @@ function App() {
                 }
               />
 
-              {/* Manshi Customer Feature Routes Wrapped in DashboardLayout */}
+              {/* Customer Money Transfer Route (To Mobile Number / UPI ID) */}
               <Route
                 path="/app/transfers"
-                element={<Navigate to="/app/wallet" replace />}
+                element={
+                  <ProtectedRoute>
+                    <CustomerMoneyTransferPage />
+                  </ProtectedRoute>
+                }
               />
               <Route
                 path="/app/payments"
@@ -259,6 +272,86 @@ function App() {
                   <ProtectedRoute>
                     <DashboardLayout title="Mutual Funds & SIP" subtitle="Top CRISP Picks • Start a SIP from ₹100">
                       <CustomerSipPage />
+                    </DashboardLayout>
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/app/credit-score"
+                element={
+                  <ProtectedRoute>
+                    <DashboardLayout title="Credit Score & CIBIL" subtitle="Check Experian & Equifax Bureau Reports with PAN">
+                      <CustomerCreditScorePage />
+                    </DashboardLayout>
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/app/giftcards"
+                element={
+                  <ProtectedRoute>
+                    <DashboardLayout title="Gift Cards & Vouchers" subtitle="Instant Brand E-Gift Vouchers powered by ZuelPay">
+                      <CustomerGiftCardsPage />
+                    </DashboardLayout>
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/app/travel"
+                element={
+                  <ProtectedRoute>
+                    <DashboardLayout title="Flights & Bus Booking" subtitle="Search Flights & Intercity Buses powered by ZuelPay">
+                      <CustomerTravelPage />
+                    </DashboardLayout>
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/app/credit-cards"
+                element={
+                  <ProtectedRoute>
+                    <DashboardLayout title="Credit Card Hub" subtitle="Pay Credit Card Bills & Transfer Credit Card Limit to Bank">
+                      <CustomerCreditCardPage />
+                    </DashboardLayout>
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/app/virtual-account"
+                element={
+                  <ProtectedRoute>
+                    <DashboardLayout title="Virtual Account & E-Collection" subtitle="Dedicated Bank Account, UPI QR & UTR Wallet Credit">
+                      <CustomerVirtualAccountPage />
+                    </DashboardLayout>
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/app/challan"
+                element={
+                  <ProtectedRoute>
+                    <DashboardLayout title="Traffic E-Challan" subtitle="Vehicle RC Lookup & Traffic E-Challan Fine Payment">
+                      <CustomerChallanPage />
+                    </DashboardLayout>
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/app/digigold"
+                element={
+                  <ProtectedRoute>
+                    <DashboardLayout title="24K Digital Gold" subtitle="Buy, Calculate GST & Sell 24K Digital Gold to Bank">
+                      <CustomerDigiGoldPage />
+                    </DashboardLayout>
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/app/verification"
+                element={
+                  <ProtectedRoute>
+                    <DashboardLayout title="KYC & Verification Suite" subtitle="Instant PAN, Aadhaar OTP, Bank, UPI, GSTIN & Vehicle Checks">
+                      <CustomerVerificationPage />
                     </DashboardLayout>
                   </ProtectedRoute>
                 }

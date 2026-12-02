@@ -21,11 +21,15 @@ import {
   Clock,
   RefreshCw,
   Award,
-  Layers
+  Layers,
+  CreditCard
 } from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
 import api from '../../services/api';
 import walletService from '../../services/walletService';
 import bankAccountService from '../../services/bankAccountService';
+import razorpayService from '../../services/razorpayService';
+import openRazorpayCheckout from '../../utils/razorpayCheckout';
 
 const PLAN_TIERS = [
   {
@@ -110,6 +114,7 @@ function calcSipFutureValue(monthlyAmount, years, annualRate = 0.12) {
 
 export default function CustomerSipPage() {
   const [searchParams] = useSearchParams();
+  const { user } = useAuth();
   // Primary views: 'hub' | 'all-funds' | 'wizard' | 'portfolio' | 'investments'
   const [view, setView] = useState(() => (searchParams.get('start') === '1' ? 'wizard' : 'hub'));
 
@@ -416,7 +421,7 @@ export default function CustomerSipPage() {
       setPinError('No mutual fund scheme selected. Please go back and select a scheme.');
       return;
     }
-    if (!/^\d{4}$|^\d{6}$/.test(pinInput)) {
+    if (paymentSource !== 'razorpay' && !/^\d{4}$|^\d{6}$/.test(pinInput)) {
       setPinError('Please enter your 4-digit or 6-digit UPI / Security PIN.');
       return;
     }
@@ -429,8 +434,33 @@ export default function CustomerSipPage() {
 
     setSubmitting(true);
     try {
-      // Verify bank UPI PIN if a linked bank account is selected
-      if (paymentSource.startsWith('bank:')) {
+      let razorpayPayload = {};
+      if (paymentSource === 'razorpay') {
+        const orderRes = await razorpayService.createSipOrder({
+          product_id: activeFund.id,
+          amount: amt
+        });
+        const orderData = orderRes?.data;
+        if (!orderData?.orderId || !orderData?.keyId) {
+          throw new Error(orderRes?.message || 'Unable to initiate Razorpay payment order.');
+        }
+
+        razorpayPayload = await openRazorpayCheckout({
+          keyId: orderData.keyId,
+          orderId: orderData.orderId,
+          amountPaise: orderData.amountPaise,
+          currency: orderData.currency || 'INR',
+          name: 'ApnaPay SIP & Wealth',
+          description: `${activeFund.product_name} (${sipFrequency === 'lumpsum' ? 'One-Time' : 'SIP Installment'})`,
+          prefill: {
+            name: user?.fullName || user?.full_name || '',
+            email: user?.email || '',
+            contact: user?.phone || ''
+          },
+          notes: { purpose: 'sip', product_id: String(activeFund.id) }
+        });
+      } else if (paymentSource.startsWith('bank:')) {
+        // Verify bank UPI PIN if a linked bank account is selected
         const bankId = Number(paymentSource.split(':')[1]);
         const bankObj = bankAccounts.find((b) => b.id === bankId);
         await bankAccountService.checkBalance(bankId, pinInput, bankObj ? !bankObj.hasUpiPin : false);
@@ -443,7 +473,8 @@ export default function CustomerSipPage() {
           amount: amt,
           payment_source: paymentSource,
           idempotency_key: `LMP-${activeFund.id}-${amt}-${Date.now()}`,
-          ...(paymentSource === 'wallet' ? { mpin: pinInput } : {})
+          ...(paymentSource === 'wallet' ? { mpin: pinInput } : {}),
+          ...razorpayPayload
         })
         : await api.post('/sip/create', {
           product_id: activeFund.id,
@@ -453,7 +484,8 @@ export default function CustomerSipPage() {
           debit_day: sipDay,
           total_installments: sipDurationMonths,
           payment_source: paymentSource,
-          ...(paymentSource === 'wallet' ? { mpin: pinInput } : {})
+          ...(paymentSource === 'wallet' ? { mpin: pinInput } : {}),
+          ...razorpayPayload
         });
 
       setSipReceipt({
@@ -2238,35 +2270,72 @@ export default function CustomerSipPage() {
                       </label>
                     );
                   })}
+
+                  <label
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '12px',
+                      borderRadius: '10px',
+                      background: '#0B1222',
+                      border: paymentSource === 'razorpay' ? '1.5px solid #00D5FF' : '1px solid rgba(255,255,255,0.1)',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      <CreditCard size={17} color="#00D5FF" />
+                      <div>
+                        <div style={{ fontSize: '13px', fontWeight: 700, color: '#FFFFFF' }}>
+                          Razorpay Payment Gateway
+                        </div>
+                        <div style={{ fontSize: '11px', color: '#94A3B8' }}>
+                          UPI, Debit/Credit Card &amp; NetBanking (Live Checkout)
+                        </div>
+                      </div>
+                    </div>
+                    <input
+                      type="radio"
+                      name="sipPaySource"
+                      checked={paymentSource === 'razorpay'}
+                      onChange={() => setPaymentSource('razorpay')}
+                    />
+                  </label>
                 </div>
               </div>
 
-              {/* PIN Input */}
-              <div>
-                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '6px' }}>
-                  Enter 4-digit or 6-digit UPI / Security PIN
-                </label>
-                <input
-                  type="password"
-                  inputMode="numeric"
-                  maxLength={6}
-                  value={pinInput}
-                  onChange={(e) => setPinInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  placeholder="••••"
-                  style={{
-                    width: '100%',
-                    height: '46px',
-                    padding: '0 14px',
-                    borderRadius: '12px',
-                    background: '#0B1222',
-                    border: '1px solid rgba(255,255,255,0.14)',
-                    color: '#FFFFFF',
-                    fontSize: '18px',
-                    letterSpacing: '0.25em',
-                    textAlign: 'center'
-                  }}
-                />
-              </div>
+              {/* PIN Input (hidden when paying via Razorpay Live Checkout) */}
+              {paymentSource === 'razorpay' ? (
+                <div style={{ padding: '11px 12px', borderRadius: '10px', background: 'rgba(0, 213, 255, 0.08)', border: '1px solid rgba(0, 213, 255, 0.25)', fontSize: '12px', color: '#BAE6FD', lineHeight: 1.45 }}>
+                  <strong>Razorpay Secure Checkout:</strong> Click below to complete your payment via Razorpay (UPI / Cards / NetBanking). Your SIP will activate automatically once verified.
+                </div>
+              ) : (
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '6px' }}>
+                    Enter 4-digit or 6-digit UPI / Security PIN
+                  </label>
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={pinInput}
+                    onChange={(e) => setPinInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="••••"
+                    style={{
+                      width: '100%',
+                      height: '46px',
+                      padding: '0 14px',
+                      borderRadius: '12px',
+                      background: '#0B1222',
+                      border: '1px solid rgba(255,255,255,0.14)',
+                      color: '#FFFFFF',
+                      fontSize: '18px',
+                      letterSpacing: '0.25em',
+                      textAlign: 'center'
+                    }}
+                  />
+                </div>
+              )}
 
               {pinError && <div style={{ color: '#F87171', fontSize: '12px', fontWeight: 600 }}>{pinError}</div>}
 
@@ -2276,15 +2345,19 @@ export default function CustomerSipPage() {
                 style={{
                   padding: '13px',
                   borderRadius: '12px',
-                  background: 'linear-gradient(135deg, #10B981, #059669)',
+                  background: paymentSource === 'razorpay' ? 'linear-gradient(135deg, #00D5FF, #0077FF)' : 'linear-gradient(135deg, #10B981, #059669)',
                   border: 'none',
-                  color: '#FFFFFF',
+                  color: paymentSource === 'razorpay' ? '#050D1B' : '#FFFFFF',
                   fontSize: '14px',
                   fontWeight: 700,
                   cursor: 'pointer'
                 }}
               >
-                {submitting ? 'Processing SIP...' : `Pay ₹${Number(sipAmount).toLocaleString('en-IN')} & Start SIP`}
+                {submitting
+                  ? 'Processing SIP...'
+                  : paymentSource === 'razorpay'
+                    ? `Pay ₹${Number(sipAmount).toLocaleString('en-IN')} via Razorpay & Start SIP`
+                    : `Pay ₹${Number(sipAmount).toLocaleString('en-IN')} & Start SIP`}
               </button>
             </form>
           )}

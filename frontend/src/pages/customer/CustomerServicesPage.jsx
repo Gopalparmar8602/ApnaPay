@@ -315,6 +315,110 @@ const CustomerServicesPage = () => {
       ]
     },
     {
+      id: 'credit_score',
+      category: 'banking',
+      title: 'Credit Score & CIBIL Report',
+      desc: 'Check your Experian / Equifax credit score, loan accounts and repayment health using your PAN.',
+      icon: TrendingUpIcon,
+      color: '#00D5FF',
+      badge: 'CIBIL / Experian',
+      badgeColor: 'cyan',
+      actions: [
+        { label: 'Check Credit Score', onClick: () => navigate('/app/credit-score') }
+      ]
+    },
+    {
+      id: 'giftcards',
+      category: 'rewards',
+      title: 'Gift Cards & Brand Vouchers',
+      desc: 'Buy instant e-Gift Cards for top retail, grocery, shopping and dining brands.',
+      icon: GiftIcon,
+      color: '#F59E0B',
+      badge: 'E-Vouchers',
+      badgeColor: 'purple',
+      actions: [
+        { label: 'Buy Gift Cards', onClick: () => navigate('/app/giftcards') }
+      ]
+    },
+    {
+      id: 'travel',
+      category: 'featured',
+      title: 'Flights & Bus Booking',
+      desc: 'Search live domestic/international flights and intercity buses with instant wallet checkout.',
+      icon: MapPinIcon,
+      color: '#06B6D4',
+      badge: 'Flight / Bus',
+      badgeColor: 'cyan',
+      actions: [
+        { label: 'Book Travel', onClick: () => navigate('/app/travel') }
+      ]
+    },
+    {
+      id: 'credit_cards',
+      category: 'bills',
+      title: 'Credit Card Hub (Bill & CC to Bank)',
+      desc: 'Fetch & pay Credit Card bills or transfer card limit to Bank via IMPS/NEFT.',
+      icon: CreditCardIcon,
+      color: '#818CF8',
+      badge: 'BBPS + Payout',
+      badgeColor: 'blue',
+      actions: [
+        { label: 'Open Credit Card Hub', onClick: () => navigate('/app/credit-cards') }
+      ]
+    },
+    {
+      id: 'virtual_account',
+      category: 'banking',
+      title: 'Virtual Account & E-Collection',
+      desc: 'Get dedicated virtual bank account & UPI QR and claim UTR deposits directly to wallet.',
+      icon: LandmarkIcon,
+      color: '#10B981',
+      badge: 'E-Collection',
+      badgeColor: 'emerald',
+      actions: [
+        { label: 'Manage Virtual Account', onClick: () => navigate('/app/virtual-account') }
+      ]
+    },
+    {
+      id: 'challan',
+      category: 'bills',
+      title: 'Traffic E-Challan & RC Check',
+      desc: 'Inspect full vehicle RC info, fetch pending traffic challans and pay fines instantly.',
+      icon: ReceiptIcon,
+      color: '#F59E0B',
+      badge: 'E-Challan',
+      badgeColor: 'amber',
+      actions: [
+        { label: 'Check & Pay Challan', onClick: () => navigate('/app/challan') }
+      ]
+    },
+    {
+      id: 'digigold',
+      category: 'investments',
+      title: '24K Digital Gold Vault',
+      desc: 'Buy and sell 99.9% pure 24K Digital Gold at live market rates with instant bank payout.',
+      icon: SparklesIcon,
+      color: '#EAB308',
+      badge: '24K Gold',
+      badgeColor: 'amber',
+      actions: [
+        { label: 'Open Gold Vault', onClick: () => navigate('/app/digigold') }
+      ]
+    },
+    {
+      id: 'verification_suite',
+      category: 'banking',
+      title: 'KYC & Verification Suite',
+      desc: 'Instant verification for PAN, Aadhaar OTP, Bank Account, UPI VPA, GSTIN, DL, Passport & FASTag.',
+      icon: ShieldCheckIcon,
+      color: '#06B6D4',
+      badge: 'Instant KYC',
+      badgeColor: 'cyan',
+      actions: [
+        { label: 'Verify Documents', onClick: () => navigate('/app/verification') }
+      ]
+    },
+    {
       id: 'payments_gateway',
       category: 'banking',
       title: 'Payments & Merchant Gateway',
@@ -1163,9 +1267,9 @@ const CustomerServicesPage = () => {
 
               <div style={{ marginTop: '12px' }}>
                 <label style={{ fontSize: '12px', color: '#A9BDD7', fontWeight: '600', display: 'block', marginBottom: '6px' }}>
-                  Transfer Amount
+                  Transfer Amount (₹)
                 </label>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px', marginBottom: '8px' }}>
                   {['100', '250', '500', '1000'].map((amt) => (
                     <button
                       key={amt}
@@ -1186,6 +1290,27 @@ const CustomerServicesPage = () => {
                     </button>
                   ))}
                 </div>
+                <input
+                  type="number"
+                  min="1"
+                  max="100000"
+                  placeholder="Or enter custom amount (₹)"
+                  value={quickAmount}
+                  onChange={(e) => setQuickAmount(e.target.value)}
+                  style={{
+                    width: '100%',
+                    height: '38px',
+                    background: '#0B1B32',
+                    border: '1px solid #1E3A5F',
+                    borderRadius: '8px',
+                    padding: '0 12px',
+                    color: '#FFFFFF',
+                    fontSize: '13px',
+                    fontWeight: '700',
+                    outline: 'none',
+                    boxSizing: 'border-box'
+                  }}
+                />
               </div>
             </div>
 
@@ -1202,12 +1327,14 @@ const CustomerServicesPage = () => {
                 type="button"
                 onClick={() => {
                   setScanPayModalOpen(false);
-                  navigate('/app/upi');
+                  navigate('/app/transfers', {
+                    state: { payee: scanUpiInput.trim(), amount: quickAmount }
+                  });
                 }}
                 className="auth-button"
                 style={{ width: 'auto', padding: '0 20px', height: '38px', fontSize: '13px', margin: 0 }}
               >
-                Proceed to Pay ₹{quickAmount} →
+                Proceed to Pay ₹{quickAmount || 0} →
               </button>
             </div>
           </div>

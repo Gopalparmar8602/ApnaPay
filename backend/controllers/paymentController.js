@@ -1,5 +1,6 @@
 const db = require("../config/db");
 const { randomUUID } = require("crypto");
+const razorpayService = require("../services/razorpayService");
 
 // Fallback demo user and provider IDs
 const DEMO_USER_ID = 1;
@@ -1221,5 +1222,160 @@ exports.receivePaymentWebhook = async (req, res) => {
       success: false,
       message: "Unable to store webhook event"
     });
+  }
+};
+
+// =====================================
+// 11. RAZORPAY GATEWAY CONFIG & ORDERS
+// =====================================
+exports.getRazorpayConfig = async (req, res) => {
+  try {
+    return res.status(200).json({
+      success: true,
+      data: {
+        configured: razorpayService.isConfigured(),
+        keyId: razorpayService.getKeyId(),
+        mode: razorpayService.getMode(),
+        currency: "INR"
+      }
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: "Unable to load Razorpay gateway configuration"
+    });
+  }
+};
+
+exports.createRazorpayOrder = async (req, res) => {
+  try {
+    const userId = req.user?.userId || req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: "Unauthorized access." });
+    }
+
+    const { amount, currency = "INR", purpose = "general_payment", notes = {} } = req.body || {};
+    if (!validAmount(amount)) {
+      return res.status(400).json({
+        success: false,
+        message: "Please enter a valid payment amount (minimum ₹1.00)."
+      });
+    }
+
+    const order = await razorpayService.createOrder({
+      userId,
+      amountInRupees: Number(amount),
+      currency,
+      purpose,
+      receiptPrefix: "PAY",
+      notes
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: "Razorpay order created successfully.",
+      data: order
+    });
+  } catch (error) {
+    console.error("Razorpay Create Order Error:", error.message);
+    return res.status(error.status || 500).json({
+      success: false,
+      message: error.message || "Unable to initiate Razorpay payment order."
+    });
+  }
+};
+
+exports.verifyRazorpayPayment = async (req, res) => {
+  let connection;
+  try {
+    const userId = req.user?.userId || req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: "Unauthorized access." });
+    }
+
+    const {
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+      description
+    } = req.body || {};
+
+    connection = await db.getConnection();
+    await connection.beginTransaction();
+
+    const verified = await razorpayService.verifyAndLockOrder({
+      userId,
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+      connection
+    });
+
+    let paymentId = null;
+    if (!verified.alreadyProcessed) {
+      paymentId = await razorpayService.recordGatewayPayment({
+        connection,
+        userId,
+        amount: verified.order.amount,
+        currency: verified.order.currency,
+        paymentMethod: verified.order.payment_method_used || "razorpay",
+        providerReference: razorpay_payment_id,
+        description: description || `Razorpay Payment (${verified.order.purpose})`
+      });
+    }
+
+    await connection.commit();
+
+    return res.status(200).json({
+      success: true,
+      alreadyProcessed: verified.alreadyProcessed,
+      message: "Razorpay payment verified successfully.",
+      data: {
+        paymentId,
+        orderId: razorpay_order_id,
+        razorpayPaymentId: razorpay_payment_id,
+        amount: Number(verified.order.amount),
+        currency: verified.order.currency,
+        method: verified.order.payment_method_used || "razorpay",
+        status: "success"
+      }
+    });
+  } catch (error) {
+    if (connection) await connection.rollback().catch(() => {});
+    console.error("Razorpay Verify Error:", error.message);
+    return res.status(error.status || 500).json({
+      success: false,
+      code: error.code,
+      message: error.message || "Razorpay payment verification failed."
+    });
+  } finally {
+    if (connection) connection.release();
+  }
+};
+
+exports.handleRazorpayWebhook = async (req, res) => {
+  try {
+    const signature = req.headers["x-razorpay-signature"];
+    const rawBody = JSON.stringify(req.body || {});
+    if (signature && !razorpayService.verifyWebhookSignature(rawBody, signature)) {
+      return res.status(400).json({ success: false, message: "Invalid webhook signature" });
+    }
+
+    const eventType = req.body?.event || "razorpay.event";
+    const eventId = req.body?.payload?.payment?.entity?.id || `rzp_${Date.now()}`;
+    const providerId = await db
+      .execute(`SELECT id FROM payment_providers WHERE LOWER(provider_name) = 'razorpay' LIMIT 1`)
+      .then(([r]) => (r.length ? r[0].id : null))
+      .catch(() => null);
+
+    await db.execute(
+      `INSERT INTO provider_webhook_events (provider_id, event_id, event_type, payload, processing_status)
+       VALUES (?, ?, ?, ?, 'received')`,
+      [providerId, String(eventId), String(eventType), rawBody]
+    ).catch(() => {});
+
+    return res.status(200).json({ success: true, received: true });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: "Webhook error" });
   }
 };

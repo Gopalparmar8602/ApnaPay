@@ -25,7 +25,8 @@ const {
     toggleWatchlist,
     getPortfolio,
     handleWebhook,
-    getAdminIntegrationInfo
+    getAdminIntegrationInfo,
+    createRazorpayOrder
 } = require("../controllers/sipController");
 
 // Investment Account (PAN / MF KYC)
@@ -46,6 +47,7 @@ router.get("/products", getProducts);
 router.get("/products/:id", getProductById);
 
 // SIP plans (Protected with Auth)
+router.post("/razorpay/create-order", authMiddleware, createRazorpayOrder);
 router.post("/create", authMiddleware, createSIP);
 router.get("/my-sips", authMiddleware, getUserSIPs);
 router.get("/user/:userId", getUserSIPs);

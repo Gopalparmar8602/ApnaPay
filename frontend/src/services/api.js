@@ -27,10 +27,8 @@ api.interceptors.request.use(
       }
     } else {
       const userToken = localStorage.getItem('apnapay_token');
-      const adminToken = localStorage.getItem('apnapay_admin_token');
-      const effectiveToken = userToken || adminToken;
-      if (effectiveToken) {
-        config.headers.Authorization = `Bearer ${effectiveToken}`;
+      if (userToken) {
+        config.headers.Authorization = `Bearer ${userToken}`;
       }
     }
 
@@ -87,6 +85,13 @@ api.interceptors.response.use(
               originalRequest.headers.Authorization = `Bearer ${newAccessToken}`;
               return api(originalRequest);
             }
+          }
+          // Missing refresh token on 401 -> clear stale customer session
+          localStorage.removeItem('apnapay_token');
+          localStorage.removeItem('apnapay_refresh_token');
+          localStorage.removeItem('apnapay_user');
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new Event('apnapay:auth_cleared'));
           }
         }
       } catch (refreshErr) {

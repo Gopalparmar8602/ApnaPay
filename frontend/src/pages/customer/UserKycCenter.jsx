@@ -1812,7 +1812,7 @@ export default function UserKycCenter() {
           >
             {/* Transfer */}
             <div
-              onClick={() => navigate('/app/money-transfer')}
+              onClick={() => navigate('/app/transfers')}
               style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px', cursor: 'pointer' }}
             >
               <div
@@ -1834,7 +1834,7 @@ export default function UserKycCenter() {
 
             {/* Add Money (Highlighted Primary) */}
             <div
-              onClick={() => navigate('/app/wallet-ledger')}
+              onClick={() => navigate('/app/wallet')}
               style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px', cursor: 'pointer' }}
             >
               <div
@@ -1857,7 +1857,7 @@ export default function UserKycCenter() {
 
             {/* Withdraw */}
             <div
-              onClick={() => navigate('/app/bank-accounts')}
+              onClick={() => navigate('/app/banks')}
               style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px', cursor: 'pointer' }}
             >
               <div
@@ -1881,7 +1881,7 @@ export default function UserKycCenter() {
           {/* Feature List (Set auto top-up, QR, Settings, Past payments) */}
           <div className="dashboard-card" style={{ padding: '8px 0', borderRadius: '16px' }}>
             <div
-              onClick={() => navigate('/app/wallet-ledger')}
+              onClick={() => navigate('/app/wallet')}
               style={{
                 display: 'flex',
                 alignItems: 'center',
@@ -1902,7 +1902,7 @@ export default function UserKycCenter() {
             </div>
 
             <div
-              onClick={() => navigate('/app/qr-payments')}
+              onClick={() => navigate('/app/upi')}
               style={{
                 display: 'flex',
                 alignItems: 'center',
@@ -1923,7 +1923,7 @@ export default function UserKycCenter() {
             </div>
 
             <div
-              onClick={() => navigate('/app/profile-settings')}
+              onClick={() => navigate('/app/profile')}
               style={{
                 display: 'flex',
                 alignItems: 'center',

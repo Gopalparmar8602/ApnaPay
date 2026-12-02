@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const { verifyUserMpin } = require('../services/mpinService');
+const razorpayService = require('../services/razorpayService');
 
 // Helper: Format amount as Indian Rupee string
 const formatCurrency = (amount, currency = 'INR') => {
@@ -838,6 +839,263 @@ exports.addMoney = async (req, res) => {
 };
 
 // ==========================================
+// 12. POST /api/wallet/transfer/razorpay/create-order
+// Validate recipient & amount, create Razorpay order for Money Transfer
+// ==========================================
+exports.createRazorpayTransferOrder = async (req, res) => {
+    try {
+        const userId = req.user?.userId;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+
+        const rawRecipient = String(req.body?.recipient || '').trim();
+        const amount = parseFloat(req.body?.amount);
+        const note = String(req.body?.note || '').trim().slice(0, 120);
+
+        const classified = classifyRecipientIdentifier(rawRecipient);
+        if (!classified.valid) {
+            return res.status(400).json({ success: false, message: classified.reason });
+        }
+        if (!amount || isNaN(amount) || amount < 1) {
+            return res.status(400).json({ success: false, message: 'Minimum transfer amount for Razorpay is ₹1.' });
+        }
+        if (amount > 100000) {
+            return res.status(400).json({ success: false, message: 'Maximum transfer limit per transaction is ₹1,00,000.' });
+        }
+
+        const receiverUser = await resolveRecipientUser(classified.normalized);
+        if (receiverUser && Number(receiverUser.id) === Number(userId)) {
+            return res.status(400).json({ success: false, message: 'Cannot transfer money to your own account.' });
+        }
+
+        const order = await razorpayService.createOrder({
+            userId,
+            amountInRupees: toDecimal(amount),
+            currency: 'INR',
+            purpose: 'money_transfer',
+            receiptPrefix: 'XFER',
+            notes: {
+                recipient: classified.normalized,
+                transferType: classified.transferType
+            },
+            metadata: {
+                recipient: classified.normalized,
+                transferType: classified.transferType,
+                receiverUserId: receiverUser?.id || null,
+                receiverName: receiverUser?.full_name || null,
+                note
+            }
+        });
+
+        return res.status(201).json({
+            success: true,
+            message: 'Razorpay money transfer order created.',
+            data: order
+        });
+    } catch (err) {
+        console.error('Create Razorpay Transfer Order Error:', err);
+        return res.status(err.status || 500).json({
+            success: false,
+            message: err.message || 'Unable to initiate Razorpay money transfer order.'
+        });
+    }
+};
+
+// ==========================================
+// 13. POST /api/wallet/transfer/razorpay/verify
+// Verify Razorpay signature and complete Money Transfer atomically
+// ==========================================
+exports.verifyRazorpayTransfer = async (req, res) => {
+    let connection;
+    try {
+        const userId = req.user?.userId;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+
+        const {
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature
+        } = req.body || {};
+
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const verified = await razorpayService.verifyAndLockOrder({
+            userId,
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature,
+            expectedPurpose: 'money_transfer',
+            connection
+        });
+
+        let meta = {};
+        try {
+            meta = typeof verified.order.metadata === 'string'
+                ? JSON.parse(verified.order.metadata)
+                : (verified.order.metadata || {});
+        } catch (_) {}
+
+        const recipient = String(meta.recipient || req.body?.recipient || '').trim();
+        const classified = classifyRecipientIdentifier(recipient);
+        const normalizedRecipient = classified.valid ? classified.normalized : recipient;
+        const transferType = meta.transferType || (classified.valid ? classified.transferType : 'Mobile Number Transfer');
+        const note = String(meta.note || req.body?.note || '').trim().slice(0, 120);
+        const amount = toDecimal(verified.order.amount);
+
+        if (verified.alreadyProcessed) {
+            const [existingTx] = await connection.execute(
+                `SELECT t.id, t.created_at FROM transactions t
+                 JOIN payments p ON t.payment_id = p.id
+                 WHERE p.provider_reference = ? AND t.user_id = ?
+                 LIMIT 1`,
+                [razorpay_payment_id, userId]
+            );
+            await connection.commit();
+            const existingId = existingTx[0]?.id || null;
+            return res.status(200).json({
+                success: true,
+                idempotentReplay: true,
+                message: 'Money transfer already verified and completed.',
+                data: {
+                    transactionId: existingId,
+                    transactionCode: existingId ? `TXN${existingId}` : razorpay_order_id,
+                    transferredAmount: amount,
+                    fee: 0,
+                    totalDebit: amount,
+                    recipient: meta.receiverName ? `${meta.receiverName} (${normalizedRecipient})` : normalizedRecipient,
+                    recipientName: meta.receiverName || null,
+                    recipientIdentifier: normalizedRecipient,
+                    transferType,
+                    paymentSource: `Razorpay (${String(verified.order.payment_method_used || 'Gateway').toUpperCase()})`,
+                    status: 'SUCCESS',
+                    note,
+                    referenceNumber: verified.order.receipt || razorpay_order_id,
+                    utrNumber: razorpay_payment_id,
+                    rrn: razorpay_payment_id,
+                    razorpayOrderId: razorpay_order_id,
+                    razorpayPaymentId: razorpay_payment_id,
+                    timestamp: existingTx[0]?.created_at || new Date().toISOString()
+                }
+            });
+        }
+
+        let receiverUser = null;
+        try {
+            receiverUser = await resolveRecipientUser(normalizedRecipient, connection);
+        } catch (_) {}
+
+        const methodUsed = String(verified.order.payment_method_used || 'razorpay').toUpperCase();
+        const paymentSourceLabel = `Razorpay (${methodUsed})`;
+        const refNum = verified.order.receipt || `RZP-${Date.now()}`;
+        const recipientLabel = receiverUser ? `${receiverUser.full_name} (${normalizedRecipient})` : normalizedRecipient;
+
+        const gatewayPaymentId = await razorpayService.recordGatewayPayment({
+            connection,
+            userId,
+            amount,
+            currency: verified.order.currency || 'INR',
+            paymentMethod: 'razorpay',
+            providerReference: razorpay_payment_id,
+            description: `Money transfer to ${recipientLabel}${note ? ` - ${note}` : ''} (${refNum})`
+        });
+
+        const [txRes] = await connection.execute(
+            `INSERT INTO transactions (user_id, payment_id, transaction_type, amount, status, description, created_at)
+             VALUES (?, ?, 'transfer', ?, 'completed', ?, NOW())`,
+            [
+                userId,
+                gatewayPaymentId,
+                amount,
+                `Money transfer to ${recipientLabel}${note ? ` - ${note}` : ''} via ${paymentSourceLabel} (${razorpay_payment_id})`.slice(0, 255)
+            ]
+        );
+        const txId = txRes.insertId;
+
+        // Credit receiver's ApnaPay Wallet if receiver is a registered ApnaPay user
+        if (receiverUser && Number(receiverUser.id) !== Number(userId)) {
+            try {
+                let [rWallets] = await connection.execute('SELECT id, available_balance FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE', [receiverUser.id]);
+                if (rWallets.length === 0) {
+                    await connection.execute('INSERT INTO wallets (user_id, currency, available_balance, status) VALUES (?, "INR", 0.00, "active")', [receiverUser.id]);
+                    [rWallets] = await connection.execute('SELECT id, available_balance FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE', [receiverUser.id]);
+                }
+                const rWallet = rWallets[0];
+                const rNewBal = toDecimal((parseFloat(rWallet.available_balance) || 0) + amount);
+                await connection.execute('UPDATE wallets SET available_balance = ? WHERE id = ?', [rNewBal, rWallet.id]);
+
+                const [rTxRes] = await connection.execute(
+                    `INSERT INTO transactions (user_id, payment_id, transaction_type, amount, status, description, created_at)
+                     VALUES (?, ?, 'deposit', ?, 'completed', ?, NOW())`,
+                    [receiverUser.id, gatewayPaymentId, amount, `Transfer received via Razorpay (${razorpay_payment_id})`]
+                );
+                const [rLtRes] = await connection.execute(
+                    `INSERT INTO ledger_transactions (reference_type, reference_id, transaction_type, status, description, created_at)
+                     VALUES ('wallet_transfer_in', ?, 'wallet_credit', 'completed', ?, NOW())`,
+                    [rTxRes.insertId, `Transfer received via Razorpay (${razorpay_payment_id})`]
+                );
+                await connection.execute(
+                    `INSERT INTO ledger_entries (ledger_transaction_id, wallet_id, entry_type, amount, created_at)
+                     VALUES (?, ?, 'credit', ?, NOW())`,
+                    [rLtRes.insertId, rWallet.id, amount]
+                );
+            } catch (_) {}
+        }
+
+        await connection.commit();
+
+        try {
+            const NotificationService = require('../services/notificationService');
+            await NotificationService.notify({
+                userId,
+                title: 'Money Transfer Sent via Razorpay',
+                message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} sent to ${recipientLabel} via ${paymentSourceLabel}. Payment ID: ${razorpay_payment_id}`,
+                category: 'wallet',
+                type: 'success'
+            });
+        } catch (_) {}
+
+        return res.status(200).json({
+            success: true,
+            message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} sent to ${recipientLabel} via Razorpay!`,
+            data: {
+                transactionId: txId,
+                transactionCode: `TXN${txId}`,
+                transferredAmount: amount,
+                fee: 0,
+                totalDebit: amount,
+                recipient: recipientLabel,
+                recipientName: receiverUser?.full_name || meta.receiverName || null,
+                recipientIdentifier: normalizedRecipient,
+                transferType,
+                paymentSource: paymentSourceLabel,
+                status: 'SUCCESS',
+                note,
+                referenceNumber: refNum,
+                utrNumber: razorpay_payment_id,
+                rrn: razorpay_payment_id,
+                razorpayOrderId: razorpay_order_id,
+                razorpayPaymentId: razorpay_payment_id,
+                timestamp: new Date().toISOString()
+            }
+        });
+    } catch (err) {
+        if (connection) await connection.rollback().catch(() => {});
+        console.error('Verify Razorpay Transfer Error:', err);
+        return res.status(err.status || 500).json({
+            success: false,
+            code: err.code,
+            message: err.message || 'Razorpay money transfer verification failed.'
+        });
+    } finally {
+        if (connection) connection.release();
+    }
+};
+
+// ==========================================
 // 7. POST /api/wallet/withdraw - Withdraw Funds to Bank
 // ==========================================
 exports.withdrawMoney = async (req, res) => {
@@ -980,6 +1238,619 @@ exports.withdrawMoney = async (req, res) => {
 };
 
 // ==========================================
+// 12. POST /api/wallet/transfer/razorpay/create-order
+// Validate recipient & amount, create Razorpay order for Money Transfer
+// ==========================================
+exports.createRazorpayTransferOrder = async (req, res) => {
+    try {
+        const userId = req.user?.userId;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+
+        const rawRecipient = String(req.body?.recipient || '').trim();
+        const amount = parseFloat(req.body?.amount);
+        const note = String(req.body?.note || '').trim().slice(0, 120);
+
+        const classified = classifyRecipientIdentifier(rawRecipient);
+        if (!classified.valid) {
+            return res.status(400).json({ success: false, message: classified.reason });
+        }
+        if (!amount || isNaN(amount) || amount < 1) {
+            return res.status(400).json({ success: false, message: 'Minimum transfer amount for Razorpay is ₹1.' });
+        }
+        if (amount > 100000) {
+            return res.status(400).json({ success: false, message: 'Maximum transfer limit per transaction is ₹1,00,000.' });
+        }
+
+        const receiverUser = await resolveRecipientUser(classified.normalized);
+        if (receiverUser && Number(receiverUser.id) === Number(userId)) {
+            return res.status(400).json({ success: false, message: 'Cannot transfer money to your own account.' });
+        }
+
+        const order = await razorpayService.createOrder({
+            userId,
+            amountInRupees: toDecimal(amount),
+            currency: 'INR',
+            purpose: 'money_transfer',
+            receiptPrefix: 'XFER',
+            notes: {
+                recipient: classified.normalized,
+                transferType: classified.transferType
+            },
+            metadata: {
+                recipient: classified.normalized,
+                transferType: classified.transferType,
+                receiverUserId: receiverUser?.id || null,
+                receiverName: receiverUser?.full_name || null,
+                note
+            }
+        });
+
+        return res.status(201).json({
+            success: true,
+            message: 'Razorpay money transfer order created.',
+            data: order
+        });
+    } catch (err) {
+        console.error('Create Razorpay Transfer Order Error:', err);
+        return res.status(err.status || 500).json({
+            success: false,
+            message: err.message || 'Unable to initiate Razorpay money transfer order.'
+        });
+    }
+};
+
+// ==========================================
+// 13. POST /api/wallet/transfer/razorpay/verify
+// Verify Razorpay signature and complete Money Transfer atomically
+// ==========================================
+exports.verifyRazorpayTransfer = async (req, res) => {
+    let connection;
+    try {
+        const userId = req.user?.userId;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+
+        const {
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature
+        } = req.body || {};
+
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const verified = await razorpayService.verifyAndLockOrder({
+            userId,
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature,
+            expectedPurpose: 'money_transfer',
+            connection
+        });
+
+        let meta = {};
+        try {
+            meta = typeof verified.order.metadata === 'string'
+                ? JSON.parse(verified.order.metadata)
+                : (verified.order.metadata || {});
+        } catch (_) {}
+
+        const recipient = String(meta.recipient || req.body?.recipient || '').trim();
+        const classified = classifyRecipientIdentifier(recipient);
+        const normalizedRecipient = classified.valid ? classified.normalized : recipient;
+        const transferType = meta.transferType || (classified.valid ? classified.transferType : 'Mobile Number Transfer');
+        const note = String(meta.note || req.body?.note || '').trim().slice(0, 120);
+        const amount = toDecimal(verified.order.amount);
+
+        if (verified.alreadyProcessed) {
+            const [existingTx] = await connection.execute(
+                `SELECT t.id, t.created_at FROM transactions t
+                 JOIN payments p ON t.payment_id = p.id
+                 WHERE p.provider_reference = ? AND t.user_id = ?
+                 LIMIT 1`,
+                [razorpay_payment_id, userId]
+            );
+            await connection.commit();
+            const existingId = existingTx[0]?.id || null;
+            return res.status(200).json({
+                success: true,
+                idempotentReplay: true,
+                message: 'Money transfer already verified and completed.',
+                data: {
+                    transactionId: existingId,
+                    transactionCode: existingId ? `TXN${existingId}` : razorpay_order_id,
+                    transferredAmount: amount,
+                    fee: 0,
+                    totalDebit: amount,
+                    recipient: meta.receiverName ? `${meta.receiverName} (${normalizedRecipient})` : normalizedRecipient,
+                    recipientName: meta.receiverName || null,
+                    recipientIdentifier: normalizedRecipient,
+                    transferType,
+                    paymentSource: `Razorpay (${String(verified.order.payment_method_used || 'Gateway').toUpperCase()})`,
+                    status: 'SUCCESS',
+                    note,
+                    referenceNumber: verified.order.receipt || razorpay_order_id,
+                    utrNumber: razorpay_payment_id,
+                    rrn: razorpay_payment_id,
+                    razorpayOrderId: razorpay_order_id,
+                    razorpayPaymentId: razorpay_payment_id,
+                    timestamp: existingTx[0]?.created_at || new Date().toISOString()
+                }
+            });
+        }
+
+        let receiverUser = null;
+        try {
+            receiverUser = await resolveRecipientUser(normalizedRecipient, connection);
+        } catch (_) {}
+
+        const methodUsed = String(verified.order.payment_method_used || 'razorpay').toUpperCase();
+        const paymentSourceLabel = `Razorpay (${methodUsed})`;
+        const refNum = verified.order.receipt || `RZP-${Date.now()}`;
+        const recipientLabel = receiverUser ? `${receiverUser.full_name} (${normalizedRecipient})` : normalizedRecipient;
+
+        const gatewayPaymentId = await razorpayService.recordGatewayPayment({
+            connection,
+            userId,
+            amount,
+            currency: verified.order.currency || 'INR',
+            paymentMethod: 'razorpay',
+            providerReference: razorpay_payment_id,
+            description: `Money transfer to ${recipientLabel}${note ? ` - ${note}` : ''} (${refNum})`
+        });
+
+        const [txRes] = await connection.execute(
+            `INSERT INTO transactions (user_id, payment_id, transaction_type, amount, status, description, created_at)
+             VALUES (?, ?, 'transfer', ?, 'completed', ?, NOW())`,
+            [
+                userId,
+                gatewayPaymentId,
+                amount,
+                `Money transfer to ${recipientLabel}${note ? ` - ${note}` : ''} via ${paymentSourceLabel} (${razorpay_payment_id})`.slice(0, 255)
+            ]
+        );
+        const txId = txRes.insertId;
+
+        // Credit receiver's ApnaPay Wallet if receiver is a registered ApnaPay user
+        if (receiverUser && Number(receiverUser.id) !== Number(userId)) {
+            try {
+                let [rWallets] = await connection.execute('SELECT id, available_balance FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE', [receiverUser.id]);
+                if (rWallets.length === 0) {
+                    await connection.execute('INSERT INTO wallets (user_id, currency, available_balance, status) VALUES (?, "INR", 0.00, "active")', [receiverUser.id]);
+                    [rWallets] = await connection.execute('SELECT id, available_balance FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE', [receiverUser.id]);
+                }
+                const rWallet = rWallets[0];
+                const rNewBal = toDecimal((parseFloat(rWallet.available_balance) || 0) + amount);
+                await connection.execute('UPDATE wallets SET available_balance = ? WHERE id = ?', [rNewBal, rWallet.id]);
+
+                const [rTxRes] = await connection.execute(
+                    `INSERT INTO transactions (user_id, payment_id, transaction_type, amount, status, description, created_at)
+                     VALUES (?, ?, 'deposit', ?, 'completed', ?, NOW())`,
+                    [receiverUser.id, gatewayPaymentId, amount, `Transfer received via Razorpay (${razorpay_payment_id})`]
+                );
+                const [rLtRes] = await connection.execute(
+                    `INSERT INTO ledger_transactions (reference_type, reference_id, transaction_type, status, description, created_at)
+                     VALUES ('wallet_transfer_in', ?, 'wallet_credit', 'completed', ?, NOW())`,
+                    [rTxRes.insertId, `Transfer received via Razorpay (${razorpay_payment_id})`]
+                );
+                await connection.execute(
+                    `INSERT INTO ledger_entries (ledger_transaction_id, wallet_id, entry_type, amount, created_at)
+                     VALUES (?, ?, 'credit', ?, NOW())`,
+                    [rLtRes.insertId, rWallet.id, amount]
+                );
+            } catch (_) {}
+        }
+
+        await connection.commit();
+
+        try {
+            const NotificationService = require('../services/notificationService');
+            await NotificationService.notify({
+                userId,
+                title: 'Money Transfer Sent via Razorpay',
+                message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} sent to ${recipientLabel} via ${paymentSourceLabel}. Payment ID: ${razorpay_payment_id}`,
+                category: 'wallet',
+                type: 'success'
+            });
+        } catch (_) {}
+
+        return res.status(200).json({
+            success: true,
+            message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} sent to ${recipientLabel} via Razorpay!`,
+            data: {
+                transactionId: txId,
+                transactionCode: `TXN${txId}`,
+                transferredAmount: amount,
+                fee: 0,
+                totalDebit: amount,
+                recipient: recipientLabel,
+                recipientName: receiverUser?.full_name || meta.receiverName || null,
+                recipientIdentifier: normalizedRecipient,
+                transferType,
+                paymentSource: paymentSourceLabel,
+                status: 'SUCCESS',
+                note,
+                referenceNumber: refNum,
+                utrNumber: razorpay_payment_id,
+                rrn: razorpay_payment_id,
+                razorpayOrderId: razorpay_order_id,
+                razorpayPaymentId: razorpay_payment_id,
+                timestamp: new Date().toISOString()
+            }
+        });
+    } catch (err) {
+        if (connection) await connection.rollback().catch(() => {});
+        console.error('Verify Razorpay Transfer Error:', err);
+        return res.status(err.status || 500).json({
+            success: false,
+            code: err.code,
+            message: err.message || 'Razorpay money transfer verification failed.'
+        });
+    } finally {
+        if (connection) connection.release();
+    }
+};
+
+// Helper: Resolve internal ApnaPay recipient by phone, UPI handle, or WLT-ID
+async function resolveRecipientUser(recipientInput, conn = db) {
+    const recipient = String(recipientInput || '').trim();
+    if (!recipient) return null;
+    const digits = recipient.replace(/\D/g, '').slice(-10);
+
+    if (recipient.toUpperCase().startsWith('WLT-') || recipient.toUpperCase().startsWith('#WLT-')) {
+        const wId = parseInt(recipient.replace(/\D/g, ''), 10);
+        if (wId) {
+            const [wRows] = await conn.execute(
+                'SELECT u.id, u.full_name, u.phone FROM wallets w JOIN users u ON w.user_id = u.id WHERE w.id = ? LIMIT 1',
+                [wId]
+            );
+            if (wRows.length > 0) return { ...wRows[0], matchType: 'ApnaPay Wallet' };
+        }
+    } else if (recipient.includes('@')) {
+        const [uRows] = await conn.execute(
+            'SELECT u.id, u.full_name, u.phone FROM upi_handles uh JOIN users u ON uh.user_id = u.id WHERE uh.upi_id = ? LIMIT 1',
+            [recipient.toLowerCase()]
+        );
+        if (uRows.length > 0) return { ...uRows[0], matchType: 'UPI ID' };
+    } else if (digits.length === 10) {
+        const [uRows] = await conn.execute(
+            'SELECT id, full_name, phone FROM users WHERE RIGHT(REPLACE(phone, " ", ""), 10) = ? LIMIT 1',
+            [digits]
+        );
+        if (uRows.length > 0) return { ...uRows[0], matchType: 'Mobile Number' };
+    }
+    return null;
+}
+
+// Helper: Validate and classify recipient identifier (Mobile, UPI ID, Wallet ID)
+function classifyRecipientIdentifier(recipientInput) {
+    const raw = String(recipientInput || '').trim();
+    if (!raw) return { valid: false, reason: 'Recipient mobile number or UPI ID is required.' };
+
+    if (raw.toUpperCase().startsWith('WLT-') || raw.toUpperCase().startsWith('#WLT-')) {
+        const wId = parseInt(raw.replace(/\D/g, ''), 10);
+        if (!wId) return { valid: false, reason: 'Invalid Wallet ID format (e.g. WLT-12).' };
+        return { valid: true, normalized: raw.toUpperCase(), transferType: 'Wallet Transfer' };
+    }
+
+    if (raw.includes('@')) {
+        const cleanUpi = raw.toLowerCase();
+        if (!/^[a-z0-9._-]{2,}@[a-z0-9]{2,}$/i.test(cleanUpi)) {
+            return { valid: false, reason: 'Enter a valid UPI ID (e.g. name@apnapay or 9876543210@upi).' };
+        }
+        return { valid: true, normalized: cleanUpi, transferType: 'UPI Transfer' };
+    }
+
+    const digits = raw.replace(/\D/g, '');
+    const indianMobile = digits.length === 12 && digits.startsWith('91') ? digits.slice(2) : digits;
+    if (!/^[6-9]\d{9}$/.test(indianMobile)) {
+        return { valid: false, reason: 'Enter a valid 10-digit Indian mobile number or UPI ID.' };
+    }
+    return { valid: true, normalized: indianMobile, transferType: 'Mobile Number Transfer' };
+}
+
+// ==========================================
+// 7B. GET /api/wallet/recipient-lookup - Resolve recipient before confirmation
+// ==========================================
+exports.lookupRecipient = async (req, res) => {
+    try {
+        const userId = req.user?.userId;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+
+        const rawRecipient = String(req.query?.recipient || '').trim();
+        const classified = classifyRecipientIdentifier(rawRecipient);
+        if (!classified.valid) {
+            return res.status(400).json({ success: false, message: classified.reason });
+        }
+
+        const receiverUser = await resolveRecipientUser(classified.normalized);
+        const selfTransfer = Boolean(receiverUser && Number(receiverUser.id) === Number(userId));
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                recipient: classified.normalized,
+                transferType: classified.transferType,
+                isRegisteredUser: Boolean(receiverUser),
+                selfTransfer,
+                recipientName: receiverUser?.full_name || null,
+                recipientPhone: receiverUser?.phone || (classified.transferType === 'Mobile Number Transfer' ? classified.normalized : null),
+                verifiedLabel: selfTransfer
+                    ? 'Cannot transfer to your own account'
+                    : receiverUser
+                        ? 'Verified ApnaPay Recipient'
+                        : 'Demo External UPI / Mobile Recipient'
+            }
+        });
+    } catch (err) {
+        console.error('Recipient Lookup Error:', err);
+        return res.status(500).json({ success: false, message: 'Unable to verify recipient details.' });
+    }
+};
+
+// ==========================================
+// 12. POST /api/wallet/transfer/razorpay/create-order
+// Validate recipient & amount, create Razorpay order for Money Transfer
+// ==========================================
+exports.createRazorpayTransferOrder = async (req, res) => {
+    try {
+        const userId = req.user?.userId;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+
+        const rawRecipient = String(req.body?.recipient || '').trim();
+        const amount = parseFloat(req.body?.amount);
+        const note = String(req.body?.note || '').trim().slice(0, 120);
+
+        const classified = classifyRecipientIdentifier(rawRecipient);
+        if (!classified.valid) {
+            return res.status(400).json({ success: false, message: classified.reason });
+        }
+        if (!amount || isNaN(amount) || amount < 1) {
+            return res.status(400).json({ success: false, message: 'Minimum transfer amount for Razorpay is ₹1.' });
+        }
+        if (amount > 100000) {
+            return res.status(400).json({ success: false, message: 'Maximum transfer limit per transaction is ₹1,00,000.' });
+        }
+
+        const receiverUser = await resolveRecipientUser(classified.normalized);
+        if (receiverUser && Number(receiverUser.id) === Number(userId)) {
+            return res.status(400).json({ success: false, message: 'Cannot transfer money to your own account.' });
+        }
+
+        const order = await razorpayService.createOrder({
+            userId,
+            amountInRupees: toDecimal(amount),
+            currency: 'INR',
+            purpose: 'money_transfer',
+            receiptPrefix: 'XFER',
+            notes: {
+                recipient: classified.normalized,
+                transferType: classified.transferType
+            },
+            metadata: {
+                recipient: classified.normalized,
+                transferType: classified.transferType,
+                receiverUserId: receiverUser?.id || null,
+                receiverName: receiverUser?.full_name || null,
+                note
+            }
+        });
+
+        return res.status(201).json({
+            success: true,
+            message: 'Razorpay money transfer order created.',
+            data: order
+        });
+    } catch (err) {
+        console.error('Create Razorpay Transfer Order Error:', err);
+        return res.status(err.status || 500).json({
+            success: false,
+            message: err.message || 'Unable to initiate Razorpay money transfer order.'
+        });
+    }
+};
+
+// ==========================================
+// 13. POST /api/wallet/transfer/razorpay/verify
+// Verify Razorpay signature and complete Money Transfer atomically
+// ==========================================
+exports.verifyRazorpayTransfer = async (req, res) => {
+    let connection;
+    try {
+        const userId = req.user?.userId;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+
+        const {
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature
+        } = req.body || {};
+
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const verified = await razorpayService.verifyAndLockOrder({
+            userId,
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature,
+            expectedPurpose: 'money_transfer',
+            connection
+        });
+
+        let meta = {};
+        try {
+            meta = typeof verified.order.metadata === 'string'
+                ? JSON.parse(verified.order.metadata)
+                : (verified.order.metadata || {});
+        } catch (_) {}
+
+        const recipient = String(meta.recipient || req.body?.recipient || '').trim();
+        const classified = classifyRecipientIdentifier(recipient);
+        const normalizedRecipient = classified.valid ? classified.normalized : recipient;
+        const transferType = meta.transferType || (classified.valid ? classified.transferType : 'Mobile Number Transfer');
+        const note = String(meta.note || req.body?.note || '').trim().slice(0, 120);
+        const amount = toDecimal(verified.order.amount);
+
+        if (verified.alreadyProcessed) {
+            const [existingTx] = await connection.execute(
+                `SELECT t.id, t.created_at FROM transactions t
+                 JOIN payments p ON t.payment_id = p.id
+                 WHERE p.provider_reference = ? AND t.user_id = ?
+                 LIMIT 1`,
+                [razorpay_payment_id, userId]
+            );
+            await connection.commit();
+            const existingId = existingTx[0]?.id || null;
+            return res.status(200).json({
+                success: true,
+                idempotentReplay: true,
+                message: 'Money transfer already verified and completed.',
+                data: {
+                    transactionId: existingId,
+                    transactionCode: existingId ? `TXN${existingId}` : razorpay_order_id,
+                    transferredAmount: amount,
+                    fee: 0,
+                    totalDebit: amount,
+                    recipient: meta.receiverName ? `${meta.receiverName} (${normalizedRecipient})` : normalizedRecipient,
+                    recipientName: meta.receiverName || null,
+                    recipientIdentifier: normalizedRecipient,
+                    transferType,
+                    paymentSource: `Razorpay (${String(verified.order.payment_method_used || 'Gateway').toUpperCase()})`,
+                    status: 'SUCCESS',
+                    note,
+                    referenceNumber: verified.order.receipt || razorpay_order_id,
+                    utrNumber: razorpay_payment_id,
+                    rrn: razorpay_payment_id,
+                    razorpayOrderId: razorpay_order_id,
+                    razorpayPaymentId: razorpay_payment_id,
+                    timestamp: existingTx[0]?.created_at || new Date().toISOString()
+                }
+            });
+        }
+
+        let receiverUser = null;
+        try {
+            receiverUser = await resolveRecipientUser(normalizedRecipient, connection);
+        } catch (_) {}
+
+        const methodUsed = String(verified.order.payment_method_used || 'razorpay').toUpperCase();
+        const paymentSourceLabel = `Razorpay (${methodUsed})`;
+        const refNum = verified.order.receipt || `RZP-${Date.now()}`;
+        const recipientLabel = receiverUser ? `${receiverUser.full_name} (${normalizedRecipient})` : normalizedRecipient;
+
+        const gatewayPaymentId = await razorpayService.recordGatewayPayment({
+            connection,
+            userId,
+            amount,
+            currency: verified.order.currency || 'INR',
+            paymentMethod: 'razorpay',
+            providerReference: razorpay_payment_id,
+            description: `Money transfer to ${recipientLabel}${note ? ` - ${note}` : ''} (${refNum})`
+        });
+
+        const [txRes] = await connection.execute(
+            `INSERT INTO transactions (user_id, payment_id, transaction_type, amount, status, description, created_at)
+             VALUES (?, ?, 'transfer', ?, 'completed', ?, NOW())`,
+            [
+                userId,
+                gatewayPaymentId,
+                amount,
+                `Money transfer to ${recipientLabel}${note ? ` - ${note}` : ''} via ${paymentSourceLabel} (${razorpay_payment_id})`.slice(0, 255)
+            ]
+        );
+        const txId = txRes.insertId;
+
+        // Credit receiver's ApnaPay Wallet if receiver is a registered ApnaPay user
+        if (receiverUser && Number(receiverUser.id) !== Number(userId)) {
+            try {
+                let [rWallets] = await connection.execute('SELECT id, available_balance FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE', [receiverUser.id]);
+                if (rWallets.length === 0) {
+                    await connection.execute('INSERT INTO wallets (user_id, currency, available_balance, status) VALUES (?, "INR", 0.00, "active")', [receiverUser.id]);
+                    [rWallets] = await connection.execute('SELECT id, available_balance FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE', [receiverUser.id]);
+                }
+                const rWallet = rWallets[0];
+                const rNewBal = toDecimal((parseFloat(rWallet.available_balance) || 0) + amount);
+                await connection.execute('UPDATE wallets SET available_balance = ? WHERE id = ?', [rNewBal, rWallet.id]);
+
+                const [rTxRes] = await connection.execute(
+                    `INSERT INTO transactions (user_id, payment_id, transaction_type, amount, status, description, created_at)
+                     VALUES (?, ?, 'deposit', ?, 'completed', ?, NOW())`,
+                    [receiverUser.id, gatewayPaymentId, amount, `Transfer received via Razorpay (${razorpay_payment_id})`]
+                );
+                const [rLtRes] = await connection.execute(
+                    `INSERT INTO ledger_transactions (reference_type, reference_id, transaction_type, status, description, created_at)
+                     VALUES ('wallet_transfer_in', ?, 'wallet_credit', 'completed', ?, NOW())`,
+                    [rTxRes.insertId, `Transfer received via Razorpay (${razorpay_payment_id})`]
+                );
+                await connection.execute(
+                    `INSERT INTO ledger_entries (ledger_transaction_id, wallet_id, entry_type, amount, created_at)
+                     VALUES (?, ?, 'credit', ?, NOW())`,
+                    [rLtRes.insertId, rWallet.id, amount]
+                );
+            } catch (_) {}
+        }
+
+        await connection.commit();
+
+        try {
+            const NotificationService = require('../services/notificationService');
+            await NotificationService.notify({
+                userId,
+                title: 'Money Transfer Sent via Razorpay',
+                message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} sent to ${recipientLabel} via ${paymentSourceLabel}. Payment ID: ${razorpay_payment_id}`,
+                category: 'wallet',
+                type: 'success'
+            });
+        } catch (_) {}
+
+        return res.status(200).json({
+            success: true,
+            message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} sent to ${recipientLabel} via Razorpay!`,
+            data: {
+                transactionId: txId,
+                transactionCode: `TXN${txId}`,
+                transferredAmount: amount,
+                fee: 0,
+                totalDebit: amount,
+                recipient: recipientLabel,
+                recipientName: receiverUser?.full_name || meta.receiverName || null,
+                recipientIdentifier: normalizedRecipient,
+                transferType,
+                paymentSource: paymentSourceLabel,
+                status: 'SUCCESS',
+                note,
+                referenceNumber: refNum,
+                utrNumber: razorpay_payment_id,
+                rrn: razorpay_payment_id,
+                razorpayOrderId: razorpay_order_id,
+                razorpayPaymentId: razorpay_payment_id,
+                timestamp: new Date().toISOString()
+            }
+        });
+    } catch (err) {
+        if (connection) await connection.rollback().catch(() => {});
+        console.error('Verify Razorpay Transfer Error:', err);
+        return res.status(err.status || 500).json({
+            success: false,
+            code: err.code,
+            message: err.message || 'Razorpay money transfer verification failed.'
+        });
+    } finally {
+        if (connection) connection.release();
+    }
+};
+
+// ==========================================
 // 8. POST /api/wallet/transfer - Wallet-to-Wallet Transfer
 // ==========================================
 exports.transferWallet = async (req, res) => {
@@ -987,24 +1858,78 @@ exports.transferWallet = async (req, res) => {
     try {
         const userId = req.user?.userId;
         const amount = parseFloat(req.body.amount);
-        const recipient = String(req.body.recipient || '').trim();
-        const note = String(req.body.note || '').trim();
+        const rawRecipient = String(req.body.recipient || '').trim();
+        const note = String(req.body.note || '').trim().slice(0, 120);
         const mpin = req.body.mpin;
+        const idempotencyKey = req.body.idempotencyKey ? String(req.body.idempotencyKey).trim().slice(0, 80) : '';
 
         if (!userId) {
             return res.status(401).json({ success: false, message: 'Unauthorized access.' });
         }
 
-        if (!recipient || recipient.length < 3) {
-            return res.status(400).json({ success: false, message: 'Please enter a valid recipient mobile number, UPI ID, or Wallet ID.' });
+        const classified = classifyRecipientIdentifier(rawRecipient);
+        if (!classified.valid) {
+            return res.status(400).json({ success: false, message: classified.reason });
         }
+        const recipient = classified.normalized;
 
         if (!amount || isNaN(amount) || amount < 1) {
             return res.status(400).json({ success: false, message: 'Please enter a valid transfer amount (minimum ₹1).' });
         }
+        if (amount > 100000) {
+            return res.status(400).json({ success: false, message: 'Maximum transfer limit per transaction is ₹1,00,000.' });
+        }
 
         connection = await db.getConnection();
         await connection.beginTransaction();
+
+        const [wallets] = await connection.execute('SELECT id, currency, available_balance FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE', [userId]);
+        if (wallets.length === 0) {
+            await connection.rollback();
+            return res.status(404).json({ success: false, message: 'Wallet not found.' });
+        }
+
+        const senderWallet = wallets[0];
+        const prevBal = parseFloat(senderWallet.available_balance) || 0;
+
+        // Idempotency / duplicate-request prevention inside locked transaction
+        if (idempotencyKey) {
+            const [dupRows] = await connection.execute(
+                `SELECT id, amount, status, description, created_at FROM transactions
+                 WHERE user_id = ? AND transaction_type = 'transfer' AND description LIKE ?
+                 LIMIT 1`,
+                [userId, `%[${idempotencyKey}]%`]
+            );
+            if (dupRows.length > 0) {
+                await connection.rollback();
+                const prevTxn = dupRows[0];
+                return res.status(200).json({
+                    success: true,
+                    idempotentReplay: true,
+                    message: 'Transfer already processed.',
+                    data: {
+                        transactionId: prevTxn.id,
+                        transactionCode: `TXN${prevTxn.id}`,
+                        walletId: senderWallet.id,
+                        availableBalance: prevBal,
+                        formattedBalance: formatCurrency(prevBal),
+                        transferredAmount: Number(prevTxn.amount),
+                        fee: 0,
+                        totalDebit: Number(prevTxn.amount),
+                        recipient,
+                        recipientIdentifier: recipient,
+                        transferType: classified.transferType,
+                        paymentSource: 'ApnaPay Wallet',
+                        status: 'SUCCESS',
+                        note,
+                        referenceNumber: idempotencyKey,
+                        utrNumber: `WLT${String(prevTxn.id).padStart(9, '0')}`,
+                        rrn: `WLT${String(prevTxn.id).padStart(9, '0')}`,
+                        timestamp: prevTxn.created_at
+                    }
+                });
+            }
+        }
 
         const mpinCheck = await verifyUserMpin(userId, mpin, connection);
         if (!mpinCheck.ok) {
@@ -1020,15 +1945,6 @@ exports.transferWallet = async (req, res) => {
             });
         }
 
-        const [wallets] = await connection.execute('SELECT id, currency, available_balance FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE', [userId]);
-        if (wallets.length === 0) {
-            await connection.rollback();
-            return res.status(404).json({ success: false, message: 'Wallet not found.' });
-        }
-
-        const senderWallet = wallets[0];
-        const prevBal = parseFloat(senderWallet.available_balance) || 0;
-
         if (prevBal < amount) {
             await connection.rollback();
             return res.status(400).json({
@@ -1040,29 +1956,7 @@ exports.transferWallet = async (req, res) => {
         // Lookup optional internal receiver by phone, UPI handle, or WLT-ID
         let receiverUser = null;
         try {
-            const digits = recipient.replace(/\D/g, '').slice(-10);
-            if (recipient.toUpperCase().startsWith('WLT-') || recipient.toUpperCase().startsWith('#WLT-')) {
-                const wId = parseInt(recipient.replace(/\D/g, ''), 10);
-                if (wId) {
-                    const [wRows] = await db.execute(
-                        'SELECT u.id, u.full_name, u.phone FROM wallets w JOIN users u ON w.user_id = u.id WHERE w.id = ? LIMIT 1',
-                        [wId]
-                    );
-                    if (wRows.length > 0) receiverUser = wRows[0];
-                }
-            } else if (recipient.includes('@')) {
-                const [uRows] = await db.execute(
-                    'SELECT u.id, u.full_name, u.phone FROM upi_handles uh JOIN users u ON uh.user_id = u.id WHERE uh.upi_id = ? LIMIT 1',
-                    [recipient.toLowerCase()]
-                );
-                if (uRows.length > 0) receiverUser = uRows[0];
-            } else if (digits.length === 10) {
-                const [uRows] = await db.execute(
-                    'SELECT id, full_name, phone FROM users WHERE RIGHT(REPLACE(phone, " ", ""), 10) = ? LIMIT 1',
-                    [digits]
-                );
-                if (uRows.length > 0) receiverUser = uRows[0];
-            }
+            receiverUser = await resolveRecipientUser(recipient, connection);
         } catch (_) { }
 
         if (receiverUser && Number(receiverUser.id) === Number(userId)) {
@@ -1076,7 +1970,8 @@ exports.transferWallet = async (req, res) => {
         const refNum = `WLTTR-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
         const utrNumber = `WLT${Date.now().toString().slice(-9)}${Math.floor(10 + Math.random() * 90)}`;
         const recipientLabel = receiverUser ? `${receiverUser.full_name} (${recipient})` : recipient;
-        const desc = `Wallet transfer to ${recipientLabel}${note ? ` - ${note}` : ''} (${refNum})`;
+        const idempTag = idempotencyKey ? ` [${idempotencyKey}]` : '';
+        const desc = `Wallet transfer to ${recipientLabel}${note ? ` - ${note}` : ''} (${refNum})${idempTag}`.slice(0, 255);
 
         const [txRes] = await connection.execute(
             `INSERT INTO transactions (user_id, transaction_type, amount, status, description, created_at)
@@ -1132,8 +2027,8 @@ exports.transferWallet = async (req, res) => {
             const NotificationService = require('../services/notificationService');
             await NotificationService.notify({
                 userId,
-                title: 'Wallet Transfer Sent',
-                message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} transferred from your ApnaPay Wallet to ${recipientLabel}.`,
+                title: 'Money Transfer Sent',
+                message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} transferred from your ApnaPay Wallet to ${recipientLabel}. Ref: ${refNum}`,
                 category: 'wallet',
                 type: 'success'
             });
@@ -1143,15 +2038,25 @@ exports.transferWallet = async (req, res) => {
             success: true,
             message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} transferred from wallet to ${recipientLabel}.`,
             data: {
+                transactionId: txId,
+                transactionCode: `TXN${txId}`,
                 walletId: senderWallet.id,
                 previousBalance: prevBal,
                 availableBalance: newBal,
                 formattedBalance: formatCurrency(newBal),
                 transferredAmount: amount,
+                fee: 0,
+                totalDebit: amount,
                 recipient: recipientLabel,
+                recipientName: receiverUser?.full_name || null,
+                recipientIdentifier: recipient,
+                transferType: classified.transferType,
+                paymentSource: 'ApnaPay Wallet',
+                status: 'SUCCESS',
                 note,
                 referenceNumber: refNum,
                 utrNumber,
+                rrn: utrNumber,
                 timestamp: new Date().toISOString()
             }
         });
@@ -1159,6 +2064,263 @@ exports.transferWallet = async (req, res) => {
         if (connection) await connection.rollback().catch(() => {});
         console.error('Wallet Transfer Error:', err);
         return res.status(500).json({ success: false, message: 'Failed to process wallet transfer.' });
+    } finally {
+        if (connection) connection.release();
+    }
+};
+
+// ==========================================
+// 12. POST /api/wallet/transfer/razorpay/create-order
+// Validate recipient & amount, create Razorpay order for Money Transfer
+// ==========================================
+exports.createRazorpayTransferOrder = async (req, res) => {
+    try {
+        const userId = req.user?.userId;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+
+        const rawRecipient = String(req.body?.recipient || '').trim();
+        const amount = parseFloat(req.body?.amount);
+        const note = String(req.body?.note || '').trim().slice(0, 120);
+
+        const classified = classifyRecipientIdentifier(rawRecipient);
+        if (!classified.valid) {
+            return res.status(400).json({ success: false, message: classified.reason });
+        }
+        if (!amount || isNaN(amount) || amount < 1) {
+            return res.status(400).json({ success: false, message: 'Minimum transfer amount for Razorpay is ₹1.' });
+        }
+        if (amount > 100000) {
+            return res.status(400).json({ success: false, message: 'Maximum transfer limit per transaction is ₹1,00,000.' });
+        }
+
+        const receiverUser = await resolveRecipientUser(classified.normalized);
+        if (receiverUser && Number(receiverUser.id) === Number(userId)) {
+            return res.status(400).json({ success: false, message: 'Cannot transfer money to your own account.' });
+        }
+
+        const order = await razorpayService.createOrder({
+            userId,
+            amountInRupees: toDecimal(amount),
+            currency: 'INR',
+            purpose: 'money_transfer',
+            receiptPrefix: 'XFER',
+            notes: {
+                recipient: classified.normalized,
+                transferType: classified.transferType
+            },
+            metadata: {
+                recipient: classified.normalized,
+                transferType: classified.transferType,
+                receiverUserId: receiverUser?.id || null,
+                receiverName: receiverUser?.full_name || null,
+                note
+            }
+        });
+
+        return res.status(201).json({
+            success: true,
+            message: 'Razorpay money transfer order created.',
+            data: order
+        });
+    } catch (err) {
+        console.error('Create Razorpay Transfer Order Error:', err);
+        return res.status(err.status || 500).json({
+            success: false,
+            message: err.message || 'Unable to initiate Razorpay money transfer order.'
+        });
+    }
+};
+
+// ==========================================
+// 13. POST /api/wallet/transfer/razorpay/verify
+// Verify Razorpay signature and complete Money Transfer atomically
+// ==========================================
+exports.verifyRazorpayTransfer = async (req, res) => {
+    let connection;
+    try {
+        const userId = req.user?.userId;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+
+        const {
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature
+        } = req.body || {};
+
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const verified = await razorpayService.verifyAndLockOrder({
+            userId,
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature,
+            expectedPurpose: 'money_transfer',
+            connection
+        });
+
+        let meta = {};
+        try {
+            meta = typeof verified.order.metadata === 'string'
+                ? JSON.parse(verified.order.metadata)
+                : (verified.order.metadata || {});
+        } catch (_) {}
+
+        const recipient = String(meta.recipient || req.body?.recipient || '').trim();
+        const classified = classifyRecipientIdentifier(recipient);
+        const normalizedRecipient = classified.valid ? classified.normalized : recipient;
+        const transferType = meta.transferType || (classified.valid ? classified.transferType : 'Mobile Number Transfer');
+        const note = String(meta.note || req.body?.note || '').trim().slice(0, 120);
+        const amount = toDecimal(verified.order.amount);
+
+        if (verified.alreadyProcessed) {
+            const [existingTx] = await connection.execute(
+                `SELECT t.id, t.created_at FROM transactions t
+                 JOIN payments p ON t.payment_id = p.id
+                 WHERE p.provider_reference = ? AND t.user_id = ?
+                 LIMIT 1`,
+                [razorpay_payment_id, userId]
+            );
+            await connection.commit();
+            const existingId = existingTx[0]?.id || null;
+            return res.status(200).json({
+                success: true,
+                idempotentReplay: true,
+                message: 'Money transfer already verified and completed.',
+                data: {
+                    transactionId: existingId,
+                    transactionCode: existingId ? `TXN${existingId}` : razorpay_order_id,
+                    transferredAmount: amount,
+                    fee: 0,
+                    totalDebit: amount,
+                    recipient: meta.receiverName ? `${meta.receiverName} (${normalizedRecipient})` : normalizedRecipient,
+                    recipientName: meta.receiverName || null,
+                    recipientIdentifier: normalizedRecipient,
+                    transferType,
+                    paymentSource: `Razorpay (${String(verified.order.payment_method_used || 'Gateway').toUpperCase()})`,
+                    status: 'SUCCESS',
+                    note,
+                    referenceNumber: verified.order.receipt || razorpay_order_id,
+                    utrNumber: razorpay_payment_id,
+                    rrn: razorpay_payment_id,
+                    razorpayOrderId: razorpay_order_id,
+                    razorpayPaymentId: razorpay_payment_id,
+                    timestamp: existingTx[0]?.created_at || new Date().toISOString()
+                }
+            });
+        }
+
+        let receiverUser = null;
+        try {
+            receiverUser = await resolveRecipientUser(normalizedRecipient, connection);
+        } catch (_) {}
+
+        const methodUsed = String(verified.order.payment_method_used || 'razorpay').toUpperCase();
+        const paymentSourceLabel = `Razorpay (${methodUsed})`;
+        const refNum = verified.order.receipt || `RZP-${Date.now()}`;
+        const recipientLabel = receiverUser ? `${receiverUser.full_name} (${normalizedRecipient})` : normalizedRecipient;
+
+        const gatewayPaymentId = await razorpayService.recordGatewayPayment({
+            connection,
+            userId,
+            amount,
+            currency: verified.order.currency || 'INR',
+            paymentMethod: 'razorpay',
+            providerReference: razorpay_payment_id,
+            description: `Money transfer to ${recipientLabel}${note ? ` - ${note}` : ''} (${refNum})`
+        });
+
+        const [txRes] = await connection.execute(
+            `INSERT INTO transactions (user_id, payment_id, transaction_type, amount, status, description, created_at)
+             VALUES (?, ?, 'transfer', ?, 'completed', ?, NOW())`,
+            [
+                userId,
+                gatewayPaymentId,
+                amount,
+                `Money transfer to ${recipientLabel}${note ? ` - ${note}` : ''} via ${paymentSourceLabel} (${razorpay_payment_id})`.slice(0, 255)
+            ]
+        );
+        const txId = txRes.insertId;
+
+        // Credit receiver's ApnaPay Wallet if receiver is a registered ApnaPay user
+        if (receiverUser && Number(receiverUser.id) !== Number(userId)) {
+            try {
+                let [rWallets] = await connection.execute('SELECT id, available_balance FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE', [receiverUser.id]);
+                if (rWallets.length === 0) {
+                    await connection.execute('INSERT INTO wallets (user_id, currency, available_balance, status) VALUES (?, "INR", 0.00, "active")', [receiverUser.id]);
+                    [rWallets] = await connection.execute('SELECT id, available_balance FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE', [receiverUser.id]);
+                }
+                const rWallet = rWallets[0];
+                const rNewBal = toDecimal((parseFloat(rWallet.available_balance) || 0) + amount);
+                await connection.execute('UPDATE wallets SET available_balance = ? WHERE id = ?', [rNewBal, rWallet.id]);
+
+                const [rTxRes] = await connection.execute(
+                    `INSERT INTO transactions (user_id, payment_id, transaction_type, amount, status, description, created_at)
+                     VALUES (?, ?, 'deposit', ?, 'completed', ?, NOW())`,
+                    [receiverUser.id, gatewayPaymentId, amount, `Transfer received via Razorpay (${razorpay_payment_id})`]
+                );
+                const [rLtRes] = await connection.execute(
+                    `INSERT INTO ledger_transactions (reference_type, reference_id, transaction_type, status, description, created_at)
+                     VALUES ('wallet_transfer_in', ?, 'wallet_credit', 'completed', ?, NOW())`,
+                    [rTxRes.insertId, `Transfer received via Razorpay (${razorpay_payment_id})`]
+                );
+                await connection.execute(
+                    `INSERT INTO ledger_entries (ledger_transaction_id, wallet_id, entry_type, amount, created_at)
+                     VALUES (?, ?, 'credit', ?, NOW())`,
+                    [rLtRes.insertId, rWallet.id, amount]
+                );
+            } catch (_) {}
+        }
+
+        await connection.commit();
+
+        try {
+            const NotificationService = require('../services/notificationService');
+            await NotificationService.notify({
+                userId,
+                title: 'Money Transfer Sent via Razorpay',
+                message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} sent to ${recipientLabel} via ${paymentSourceLabel}. Payment ID: ${razorpay_payment_id}`,
+                category: 'wallet',
+                type: 'success'
+            });
+        } catch (_) {}
+
+        return res.status(200).json({
+            success: true,
+            message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} sent to ${recipientLabel} via Razorpay!`,
+            data: {
+                transactionId: txId,
+                transactionCode: `TXN${txId}`,
+                transferredAmount: amount,
+                fee: 0,
+                totalDebit: amount,
+                recipient: recipientLabel,
+                recipientName: receiverUser?.full_name || meta.receiverName || null,
+                recipientIdentifier: normalizedRecipient,
+                transferType,
+                paymentSource: paymentSourceLabel,
+                status: 'SUCCESS',
+                note,
+                referenceNumber: refNum,
+                utrNumber: razorpay_payment_id,
+                rrn: razorpay_payment_id,
+                razorpayOrderId: razorpay_order_id,
+                razorpayPaymentId: razorpay_payment_id,
+                timestamp: new Date().toISOString()
+            }
+        });
+    } catch (err) {
+        if (connection) await connection.rollback().catch(() => {});
+        console.error('Verify Razorpay Transfer Error:', err);
+        return res.status(err.status || 500).json({
+            success: false,
+            code: err.code,
+            message: err.message || 'Razorpay money transfer verification failed.'
+        });
     } finally {
         if (connection) connection.release();
     }
@@ -1244,6 +2406,488 @@ exports.quickLinkBank = async (req, res) => {
     } catch (err) {
         console.error('Quick Link Bank Error:', err);
         return res.status(500).json({ success: false, message: 'Failed to link bank account.' });
+    }
+};
+
+// ==========================================
+// 10. POST /api/wallet/razorpay/create-order
+// Create Razorpay order after verifying amount & wallet KYC cap
+// ==========================================
+exports.createRazorpayTopupOrder = async (req, res) => {
+    try {
+        const userId = req.user?.userId;
+        const amount = parseFloat(req.body?.amount);
+
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+        if (!amount || isNaN(amount) || amount < 1) {
+            return res.status(400).json({ success: false, message: 'Please enter a valid amount (minimum ₹1).' });
+        }
+        if (amount > 100000) {
+            return res.status(400).json({ success: false, message: 'Maximum top-up amount per transaction is ₹1,00,000.' });
+        }
+
+        const [wallets] = await db.execute(
+            'SELECT id, available_balance FROM wallets WHERE user_id = ? LIMIT 1',
+            [userId]
+        );
+        const prevBal = wallets.length > 0 ? parseFloat(wallets[0].available_balance) || 0 : 0;
+
+        const [kycRows] = await db.execute(
+            'SELECT verification_status FROM kyc_records WHERE user_id = ? ORDER BY created_at DESC LIMIT 1',
+            [userId]
+        );
+        const kycStatus = kycRows.length > 0 ? kycRows[0].verification_status : 'unverified';
+        const maxCap = kycStatus === 'verified' ? 200000 : 100000;
+
+        if (toDecimal(prevBal + amount) > maxCap) {
+            const headroom = Math.max(0, maxCap - prevBal);
+            return res.status(400).json({
+                success: false,
+                message: `Wallet capacity exceeded (${formatCurrency(maxCap)} max). You can add up to ${formatCurrency(headroom)}.`
+            });
+        }
+
+        const order = await razorpayService.createOrder({
+            userId,
+            amountInRupees: toDecimal(amount),
+            currency: 'INR',
+            purpose: 'wallet_topup',
+            receiptPrefix: 'WALLET',
+            notes: {
+                flow: 'wallet_topup',
+                methodHint: req.body?.paymentMethod || 'Razorpay'
+            },
+            metadata: {
+                paymentMethod: req.body?.paymentMethod || 'Razorpay'
+            }
+        });
+
+        return res.status(201).json({
+            success: true,
+            message: 'Razorpay wallet top-up order created.',
+            data: order
+        });
+    } catch (err) {
+        console.error('Create Razorpay Wallet Top-up Order Error:', err);
+        return res.status(err.status || 500).json({
+            success: false,
+            message: err.message || 'Unable to initiate Razorpay wallet top-up.'
+        });
+    }
+};
+
+// ==========================================
+// 11. POST /api/wallet/razorpay/verify
+// Verify Razorpay payment signature and atomically credit ApnaPay Wallet
+// ==========================================
+exports.verifyRazorpayTopup = async (req, res) => {
+    let connection;
+    try {
+        const userId = req.user?.userId;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+
+        const {
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature
+        } = req.body || {};
+
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const verified = await razorpayService.verifyAndLockOrder({
+            userId,
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature,
+            expectedPurpose: 'wallet_topup',
+            connection
+        });
+
+        let [wallets] = await connection.execute(
+            'SELECT id, currency, available_balance FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE',
+            [userId]
+        );
+        if (wallets.length === 0) {
+            await connection.execute(
+                'INSERT INTO wallets (user_id, currency, available_balance, status) VALUES (?, "INR", 0.00, "active")',
+                [userId]
+            );
+            [wallets] = await connection.execute(
+                'SELECT id, currency, available_balance FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE',
+                [userId]
+            );
+        }
+        const wallet = wallets[0];
+        const amount = toDecimal(verified.order.amount);
+
+        if (verified.alreadyProcessed) {
+            await connection.rollback();
+            const curBal = parseFloat(wallet.available_balance) || 0;
+            return res.status(200).json({
+                success: true,
+                alreadyProcessed: true,
+                message: 'Wallet top-up already verified and credited.',
+                data: {
+                    walletId: wallet.id,
+                    availableBalance: curBal,
+                    formattedBalance: formatCurrency(curBal),
+                    addedAmount: amount,
+                    paymentMethod: 'Razorpay',
+                    sourceLabel: `Razorpay (${verified.order.payment_method_used || 'Gateway'})`,
+                    referenceNumber: verified.order.receipt,
+                    utrNumber: razorpay_payment_id,
+                    razorpayOrderId: razorpay_order_id,
+                    razorpayPaymentId: razorpay_payment_id,
+                    timestamp: new Date().toISOString()
+                }
+            });
+        }
+
+        const prevBal = parseFloat(wallet.available_balance) || 0;
+        const newBal = toDecimal(prevBal + amount);
+
+        await connection.execute(
+            'UPDATE wallets SET available_balance = ? WHERE id = ?',
+            [newBal, wallet.id]
+        );
+
+        const methodUsed = String(verified.order.payment_method_used || 'razorpay').toUpperCase();
+        const methodDesc = `Razorpay (${methodUsed})`;
+        const refNum = verified.order.receipt || `RZP-${Date.now()}`;
+
+        const gatewayPaymentId = await razorpayService.recordGatewayPayment({
+            connection,
+            userId,
+            amount,
+            currency: verified.order.currency || 'INR',
+            paymentMethod: 'razorpay',
+            providerReference: razorpay_payment_id,
+            description: `Wallet top-up via ${methodDesc} (${refNum})`
+        });
+
+        const [txRes] = await connection.execute(
+            `INSERT INTO transactions (user_id, payment_id, transaction_type, amount, status, description, created_at)
+             VALUES (?, ?, 'deposit', ?, 'completed', ?, NOW())`,
+            [userId, gatewayPaymentId, amount, `Wallet top-up via ${methodDesc} (${razorpay_payment_id})`]
+        );
+        const txId = txRes.insertId;
+
+        const [ltRes] = await connection.execute(
+            `INSERT INTO ledger_transactions (reference_type, reference_id, transaction_type, status, description, created_at)
+             VALUES ('wallet_topup', ?, 'wallet_credit', 'completed', ?, NOW())`,
+            [txId, `Funds added via ${methodDesc} (${razorpay_payment_id})`]
+        );
+        const ltId = ltRes.insertId;
+
+        await connection.execute(
+            `INSERT INTO ledger_entries (ledger_transaction_id, wallet_id, entry_type, amount, created_at)
+             VALUES (?, ?, 'credit', ?, NOW())`,
+            [ltId, wallet.id, amount]
+        );
+
+        await connection.commit();
+
+        try {
+            const NotificationService = require('../services/notificationService');
+            await NotificationService.notify({
+                userId,
+                title: 'Money Added via Razorpay',
+                message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} has been credited to your ApnaPay Wallet via ${methodDesc}. Payment ID: ${razorpay_payment_id}`,
+                category: 'wallet',
+                type: 'success'
+            });
+        } catch (_) { }
+
+        return res.status(200).json({
+            success: true,
+            message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} successfully added to your wallet via Razorpay!`,
+            data: {
+                walletId: wallet.id,
+                previousBalance: prevBal,
+                availableBalance: newBal,
+                formattedBalance: formatCurrency(newBal),
+                addedAmount: amount,
+                paymentMethod: 'Razorpay',
+                sourceLabel: methodDesc,
+                referenceNumber: refNum,
+                utrNumber: razorpay_payment_id,
+                razorpayOrderId: razorpay_order_id,
+                razorpayPaymentId: razorpay_payment_id,
+                timestamp: new Date().toISOString()
+            }
+        });
+    } catch (err) {
+        if (connection) await connection.rollback().catch(() => {});
+        console.error('Verify Razorpay Wallet Top-up Error:', err);
+        return res.status(err.status || 500).json({
+            success: false,
+            code: err.code,
+            message: err.message || 'Razorpay payment verification failed.'
+        });
+    } finally {
+        if (connection) connection.release();
+    }
+};
+
+// ==========================================
+// 12. POST /api/wallet/transfer/razorpay/create-order
+// Validate recipient & amount, create Razorpay order for Money Transfer
+// ==========================================
+exports.createRazorpayTransferOrder = async (req, res) => {
+    try {
+        const userId = req.user?.userId;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+
+        const rawRecipient = String(req.body?.recipient || '').trim();
+        const amount = parseFloat(req.body?.amount);
+        const note = String(req.body?.note || '').trim().slice(0, 120);
+
+        const classified = classifyRecipientIdentifier(rawRecipient);
+        if (!classified.valid) {
+            return res.status(400).json({ success: false, message: classified.reason });
+        }
+        if (!amount || isNaN(amount) || amount < 1) {
+            return res.status(400).json({ success: false, message: 'Minimum transfer amount for Razorpay is ₹1.' });
+        }
+        if (amount > 100000) {
+            return res.status(400).json({ success: false, message: 'Maximum transfer limit per transaction is ₹1,00,000.' });
+        }
+
+        const receiverUser = await resolveRecipientUser(classified.normalized);
+        if (receiverUser && Number(receiverUser.id) === Number(userId)) {
+            return res.status(400).json({ success: false, message: 'Cannot transfer money to your own account.' });
+        }
+
+        const order = await razorpayService.createOrder({
+            userId,
+            amountInRupees: toDecimal(amount),
+            currency: 'INR',
+            purpose: 'money_transfer',
+            receiptPrefix: 'XFER',
+            notes: {
+                recipient: classified.normalized,
+                transferType: classified.transferType
+            },
+            metadata: {
+                recipient: classified.normalized,
+                transferType: classified.transferType,
+                receiverUserId: receiverUser?.id || null,
+                receiverName: receiverUser?.full_name || null,
+                note
+            }
+        });
+
+        return res.status(201).json({
+            success: true,
+            message: 'Razorpay money transfer order created.',
+            data: order
+        });
+    } catch (err) {
+        console.error('Create Razorpay Transfer Order Error:', err);
+        return res.status(err.status || 500).json({
+            success: false,
+            message: err.message || 'Unable to initiate Razorpay money transfer order.'
+        });
+    }
+};
+
+// ==========================================
+// 13. POST /api/wallet/transfer/razorpay/verify
+// Verify Razorpay signature and complete Money Transfer atomically
+// ==========================================
+exports.verifyRazorpayTransfer = async (req, res) => {
+    let connection;
+    try {
+        const userId = req.user?.userId;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+
+        const {
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature
+        } = req.body || {};
+
+        connection = await db.getConnection();
+        await connection.beginTransaction();
+
+        const verified = await razorpayService.verifyAndLockOrder({
+            userId,
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature,
+            expectedPurpose: 'money_transfer',
+            connection
+        });
+
+        let meta = {};
+        try {
+            meta = typeof verified.order.metadata === 'string'
+                ? JSON.parse(verified.order.metadata)
+                : (verified.order.metadata || {});
+        } catch (_) {}
+
+        const recipient = String(meta.recipient || req.body?.recipient || '').trim();
+        const classified = classifyRecipientIdentifier(recipient);
+        const normalizedRecipient = classified.valid ? classified.normalized : recipient;
+        const transferType = meta.transferType || (classified.valid ? classified.transferType : 'Mobile Number Transfer');
+        const note = String(meta.note || req.body?.note || '').trim().slice(0, 120);
+        const amount = toDecimal(verified.order.amount);
+
+        if (verified.alreadyProcessed) {
+            const [existingTx] = await connection.execute(
+                `SELECT t.id, t.created_at FROM transactions t
+                 JOIN payments p ON t.payment_id = p.id
+                 WHERE p.provider_reference = ? AND t.user_id = ?
+                 LIMIT 1`,
+                [razorpay_payment_id, userId]
+            );
+            await connection.commit();
+            const existingId = existingTx[0]?.id || null;
+            return res.status(200).json({
+                success: true,
+                idempotentReplay: true,
+                message: 'Money transfer already verified and completed.',
+                data: {
+                    transactionId: existingId,
+                    transactionCode: existingId ? `TXN${existingId}` : razorpay_order_id,
+                    transferredAmount: amount,
+                    fee: 0,
+                    totalDebit: amount,
+                    recipient: meta.receiverName ? `${meta.receiverName} (${normalizedRecipient})` : normalizedRecipient,
+                    recipientName: meta.receiverName || null,
+                    recipientIdentifier: normalizedRecipient,
+                    transferType,
+                    paymentSource: `Razorpay (${String(verified.order.payment_method_used || 'Gateway').toUpperCase()})`,
+                    status: 'SUCCESS',
+                    note,
+                    referenceNumber: verified.order.receipt || razorpay_order_id,
+                    utrNumber: razorpay_payment_id,
+                    rrn: razorpay_payment_id,
+                    razorpayOrderId: razorpay_order_id,
+                    razorpayPaymentId: razorpay_payment_id,
+                    timestamp: existingTx[0]?.created_at || new Date().toISOString()
+                }
+            });
+        }
+
+        let receiverUser = null;
+        try {
+            receiverUser = await resolveRecipientUser(normalizedRecipient, connection);
+        } catch (_) {}
+
+        const methodUsed = String(verified.order.payment_method_used || 'razorpay').toUpperCase();
+        const paymentSourceLabel = `Razorpay (${methodUsed})`;
+        const refNum = verified.order.receipt || `RZP-${Date.now()}`;
+        const recipientLabel = receiverUser ? `${receiverUser.full_name} (${normalizedRecipient})` : normalizedRecipient;
+
+        const gatewayPaymentId = await razorpayService.recordGatewayPayment({
+            connection,
+            userId,
+            amount,
+            currency: verified.order.currency || 'INR',
+            paymentMethod: 'razorpay',
+            providerReference: razorpay_payment_id,
+            description: `Money transfer to ${recipientLabel}${note ? ` - ${note}` : ''} (${refNum})`
+        });
+
+        const [txRes] = await connection.execute(
+            `INSERT INTO transactions (user_id, payment_id, transaction_type, amount, status, description, created_at)
+             VALUES (?, ?, 'transfer', ?, 'completed', ?, NOW())`,
+            [
+                userId,
+                gatewayPaymentId,
+                amount,
+                `Money transfer to ${recipientLabel}${note ? ` - ${note}` : ''} via ${paymentSourceLabel} (${razorpay_payment_id})`.slice(0, 255)
+            ]
+        );
+        const txId = txRes.insertId;
+
+        // Credit receiver's ApnaPay Wallet if receiver is a registered ApnaPay user
+        if (receiverUser && Number(receiverUser.id) !== Number(userId)) {
+            try {
+                let [rWallets] = await connection.execute('SELECT id, available_balance FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE', [receiverUser.id]);
+                if (rWallets.length === 0) {
+                    await connection.execute('INSERT INTO wallets (user_id, currency, available_balance, status) VALUES (?, "INR", 0.00, "active")', [receiverUser.id]);
+                    [rWallets] = await connection.execute('SELECT id, available_balance FROM wallets WHERE user_id = ? LIMIT 1 FOR UPDATE', [receiverUser.id]);
+                }
+                const rWallet = rWallets[0];
+                const rNewBal = toDecimal((parseFloat(rWallet.available_balance) || 0) + amount);
+                await connection.execute('UPDATE wallets SET available_balance = ? WHERE id = ?', [rNewBal, rWallet.id]);
+
+                const [rTxRes] = await connection.execute(
+                    `INSERT INTO transactions (user_id, payment_id, transaction_type, amount, status, description, created_at)
+                     VALUES (?, ?, 'deposit', ?, 'completed', ?, NOW())`,
+                    [receiverUser.id, gatewayPaymentId, amount, `Transfer received via Razorpay (${razorpay_payment_id})`]
+                );
+                const [rLtRes] = await connection.execute(
+                    `INSERT INTO ledger_transactions (reference_type, reference_id, transaction_type, status, description, created_at)
+                     VALUES ('wallet_transfer_in', ?, 'wallet_credit', 'completed', ?, NOW())`,
+                    [rTxRes.insertId, `Transfer received via Razorpay (${razorpay_payment_id})`]
+                );
+                await connection.execute(
+                    `INSERT INTO ledger_entries (ledger_transaction_id, wallet_id, entry_type, amount, created_at)
+                     VALUES (?, ?, 'credit', ?, NOW())`,
+                    [rLtRes.insertId, rWallet.id, amount]
+                );
+            } catch (_) {}
+        }
+
+        await connection.commit();
+
+        try {
+            const NotificationService = require('../services/notificationService');
+            await NotificationService.notify({
+                userId,
+                title: 'Money Transfer Sent via Razorpay',
+                message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} sent to ${recipientLabel} via ${paymentSourceLabel}. Payment ID: ${razorpay_payment_id}`,
+                category: 'wallet',
+                type: 'success'
+            });
+        } catch (_) {}
+
+        return res.status(200).json({
+            success: true,
+            message: `₹${amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })} sent to ${recipientLabel} via Razorpay!`,
+            data: {
+                transactionId: txId,
+                transactionCode: `TXN${txId}`,
+                transferredAmount: amount,
+                fee: 0,
+                totalDebit: amount,
+                recipient: recipientLabel,
+                recipientName: receiverUser?.full_name || meta.receiverName || null,
+                recipientIdentifier: normalizedRecipient,
+                transferType,
+                paymentSource: paymentSourceLabel,
+                status: 'SUCCESS',
+                note,
+                referenceNumber: refNum,
+                utrNumber: razorpay_payment_id,
+                rrn: razorpay_payment_id,
+                razorpayOrderId: razorpay_order_id,
+                razorpayPaymentId: razorpay_payment_id,
+                timestamp: new Date().toISOString()
+            }
+        });
+    } catch (err) {
+        if (connection) await connection.rollback().catch(() => {});
+        console.error('Verify Razorpay Transfer Error:', err);
+        return res.status(err.status || 500).json({
+            success: false,
+            code: err.code,
+            message: err.message || 'Razorpay money transfer verification failed.'
+        });
+    } finally {
+        if (connection) connection.release();
     }
 };
 

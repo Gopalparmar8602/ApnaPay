@@ -25,11 +25,18 @@ router.get('/limits', walletController.getWalletLimits);
 router.post('/add-money', walletController.addMoney);
 router.post('/top-up', walletController.addMoney);
 
+// Razorpay Live Gateway Wallet Top-up
+router.post('/razorpay/create-order', walletController.createRazorpayTopupOrder);
+router.post('/razorpay/verify', walletController.verifyRazorpayTopup);
+
 // 7. POST /api/wallet/withdraw - Withdraw funds to linked bank
 router.post('/withdraw', walletController.withdrawMoney);
 
-// 8. POST /api/wallet/transfer - Wallet-to-wallet transfer
+// 8. POST /api/wallet/transfer - Wallet-to-wallet transfer & recipient lookup
+router.get('/recipient-lookup', walletController.lookupRecipient);
 router.post('/transfer', walletController.transferWallet);
+router.post('/transfer/razorpay/create-order', walletController.createRazorpayTransferOrder);
+router.post('/transfer/razorpay/verify', walletController.verifyRazorpayTransfer);
 
 // 9. POST /api/wallet/link-bank - Quick link bank from Wallet Withdraw
 router.post('/link-bank', walletController.quickLinkBank);

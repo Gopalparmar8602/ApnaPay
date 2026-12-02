@@ -10,7 +10,7 @@ const isTokenValid = (jwtToken) => {
     const parts = jwtToken.split('.');
     if (parts.length !== 3) return false;
     const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
-    if (!payload.exp) return true;
+    if (!payload.exp) return false;
     // Check if token has expired (with 10-second buffer)
     return payload.exp * 1000 > Date.now() + 10000;
   } catch {

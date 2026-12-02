@@ -5,6 +5,9 @@ const billValidationService = require('../services/billPayment/billValidationSer
 const billPaymentService = require('../services/billPayment/billPaymentService');
 const { verifyUserMpin } = require('../services/mpinService');
 const billFavoriteService = require('../services/billPayment/billFavoriteService');
+const razorpayService = require('../services/razorpayService');
+const zuelpayBillService = require('../services/billPayment/zuelpayBillService');
+const db = require('../config/db');
 
 class BillPaymentController {
   /**
@@ -446,6 +449,297 @@ class BillPaymentController {
         success: false,
         message: err.message || 'Failed to delete saved favorite.',
         data: null
+      });
+    }
+  }
+
+  /**
+   * API 11: POST /api/bills/razorpay/create-order
+   * Validate bill and create a Razorpay order
+   */
+  async createRazorpayOrder(req, res) {
+    try {
+      const userId = req.user?.userId;
+      const { billerId, consumerNumber, fetchReferenceId, amount } = req.body || {};
+
+      if (!userId) {
+        return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+      }
+      if (!billerId || !consumerNumber || !fetchReferenceId) {
+        return res.status(400).json({
+          success: false,
+          message: 'billerId, consumerNumber, and fetchReferenceId are required.'
+        });
+      }
+
+      const valResult = await billValidationService.validateBillForPayment({
+        userId,
+        billerId,
+        consumerNumber,
+        fetchReferenceId,
+        amount
+      });
+
+      const billAmount = Number(valResult.verifiedAmount || amount);
+      const order = await razorpayService.createOrder({
+        userId,
+        amountInRupees: billAmount,
+        currency: 'INR',
+        purpose: 'bill_payment',
+        receiptPrefix: 'BILL',
+        notes: {
+          billerId: String(billerId),
+          consumerNumber: String(consumerNumber),
+          fetchReferenceId: String(fetchReferenceId)
+        },
+        metadata: {
+          billerId,
+          consumerNumber,
+          fetchReferenceId
+        }
+      });
+
+      return res.status(201).json({
+        success: true,
+        message: 'Razorpay bill payment order created.',
+        data: order
+      });
+    } catch (err) {
+      console.error('Bill Razorpay createOrder Error:', err);
+      return res.status(err.status || 500).json({
+        success: false,
+        message: err.message || 'Failed to initiate Razorpay bill payment.'
+      });
+    }
+  }
+
+  /**
+   * API 12: POST /api/bills/razorpay/verify
+   * Verify Razorpay signature and settle the bill payment
+   */
+  async verifyRazorpayPayment(req, res) {
+    let conn;
+    try {
+      const userId = req.user?.userId;
+      if (!userId) {
+        return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+      }
+
+      const {
+        razorpay_order_id,
+        razorpay_payment_id,
+        razorpay_signature,
+        billerId,
+        consumerNumber,
+        fetchReferenceId,
+        amount,
+        idempotencyKey
+      } = req.body || {};
+
+      conn = await db.getConnection();
+      await conn.beginTransaction();
+
+      const verified = await razorpayService.verifyAndLockOrder({
+        userId,
+        razorpay_order_id,
+        razorpay_payment_id,
+        razorpay_signature,
+        expectedPurpose: 'bill_payment',
+        connection: conn
+      });
+
+      let gatewayPaymentId = null;
+      if (!verified.alreadyProcessed) {
+        gatewayPaymentId = await razorpayService.recordGatewayPayment({
+          connection: conn,
+          userId,
+          amount: verified.order.amount,
+          currency: verified.order.currency || 'INR',
+          paymentMethod: verified.order.payment_method_used || 'razorpay',
+          providerReference: razorpay_payment_id,
+          description: `Razorpay Bill Payment (${consumerNumber})`
+        });
+      }
+
+      await conn.commit();
+      conn.release();
+      conn = null;
+
+      const result = await billPaymentService.processBillPayment({
+        userId,
+        billerId,
+        consumerNumber,
+        fetchReferenceId,
+        amount: Number(verified.order.amount || amount),
+        paymentMode: 'RAZORPAY',
+        idempotencyKey: idempotencyKey || razorpay_order_id,
+        providerReferenceOverride: razorpay_payment_id,
+        gatewayPaymentId
+      });
+
+      return res.status(201).json({
+        success: true,
+        message: 'Bill payment processed via Razorpay Live Gateway!',
+        data: result
+      });
+    } catch (err) {
+      if (conn) await conn.rollback().catch(() => {});
+      console.error('Bill Razorpay verify Error:', err);
+      return res.status(err.status || 500).json({
+        success: false,
+        code: err.code,
+        message: err.message || 'Failed to verify Razorpay bill payment.'
+      });
+    } finally {
+      if (conn) conn.release();
+    }
+  }
+
+  // ==========================================
+  // ZUELPAY LIVE BBPS UTILITY BILL APIs
+  // ==========================================
+  async getZuelpayCategories(req, res) {
+    try {
+      const resp = await zuelpayBillService.getCategories();
+      if (!resp.ok) {
+        return res.status(502).json({
+          success: false,
+          code: resp.code || 'ZUELPAY_BILL_CAT_ERROR',
+          detectedIp: resp.detectedIp || null,
+          message: resp.message,
+          data: []
+        });
+      }
+      return res.status(200).json({
+        success: true,
+        source: resp.source || 'zuelpay',
+        count: resp.categories.length,
+        data: resp.categories
+      });
+    } catch (err) {
+      return res.status(err.status || 502).json({
+        success: false,
+        code: err.code,
+        message: err.message || 'Unable to load ZuelPay bill categories.'
+      });
+    }
+  }
+
+  async getZuelpayBillers(req, res) {
+    try {
+      const type = String(req.query?.type || 'ELECTRICITY').trim().toUpperCase();
+      const resp = await zuelpayBillService.getBillersByType(type);
+      if (!resp.ok) {
+        return res.status(502).json({
+          success: false,
+          code: resp.code || 'ZUELPAY_BILLERS_ERROR',
+          detectedIp: resp.detectedIp || null,
+          message: resp.message,
+          data: []
+        });
+      }
+      return res.status(200).json({
+        success: true,
+        source: resp.source || 'zuelpay',
+        type: resp.type,
+        count: resp.billers.length,
+        data: resp.billers
+      });
+    } catch (err) {
+      return res.status(err.status || 502).json({
+        success: false,
+        code: err.code,
+        message: err.message || 'Unable to load ZuelPay billers.'
+      });
+    }
+  }
+
+  async fetchZuelpayBill(req, res) {
+    try {
+      const { code, paramPrimary, optional1, optional2, optional3, optional4, optional5 } = req.body || {};
+      if (!code || !paramPrimary) {
+        return res.status(400).json({
+          success: false,
+          message: 'Biller code and primary consumer parameter (paramPrimary) are required.'
+        });
+      }
+      const resp = await zuelpayBillService.fetchBill({
+        code,
+        paramPrimary,
+        optional1,
+        optional2,
+        optional3,
+        optional4,
+        optional5
+      });
+      if (!resp.ok) {
+        return res.status(502).json({
+          success: false,
+          code: resp.code || 'ZUELPAY_BILL_FETCH_FAILED',
+          detectedIp: resp.detectedIp || null,
+          message: resp.message
+        });
+      }
+      return res.status(200).json({
+        success: true,
+        message: 'Live bill fetched from ZuelPay BBPS.',
+        data: resp
+      });
+    } catch (err) {
+      return res.status(err.status || 502).json({
+        success: false,
+        code: err.code,
+        message: err.message || 'Unable to fetch live bill from ZuelPay.'
+      });
+    }
+  }
+
+  async payZuelpayBill(req, res) {
+    try {
+      const userId = req.user?.userId || req.user?.id;
+      const {
+        code,
+        billerName,
+        categoryType,
+        paramPrimary,
+        optional1,
+        optional2,
+        optional3,
+        optional4,
+        optional5,
+        amount,
+        mpin,
+        idempotencyKey
+      } = req.body || {};
+
+      const result = await zuelpayBillService.payBill({
+        userId,
+        code,
+        billerName,
+        categoryType,
+        paramPrimary,
+        optional1,
+        optional2,
+        optional3,
+        optional4,
+        optional5,
+        amount,
+        mpin,
+        idempotencyKey
+      });
+
+      return res.status(result.status === 'PENDING' ? 202 : 200).json({
+        success: true,
+        message: result.message,
+        data: result
+      });
+    } catch (err) {
+      return res.status(err.status || 400).json({
+        success: false,
+        code: err.code,
+        detectedIp: err.detectedIp || null,
+        refunded: err.refunded || false,
+        message: err.message || 'ZuelPay bill payment failed.'
       });
     }
   }
