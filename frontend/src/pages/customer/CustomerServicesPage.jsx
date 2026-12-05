@@ -68,15 +68,12 @@ const CustomerServicesPage = () => {
   const [dataLoading, setDataLoading] = useState(true);
 
   // Modals state
-  const [qrModalOpen, setQrModalOpen] = useState(false);
-  const [scanPayModalOpen, setScanPayModalOpen] = useState(false);
   const [sipModalOpen, setSipModalOpen] = useState(false);
   const [rewardsModalOpen, setRewardsModalOpen] = useState(false);
   const [quickTransferModalOpen, setQuickTransferModalOpen] = useState(false);
 
   // Interactive interaction states
   const [toastMessage, setToastMessage] = useState('');
-  const [copiedUpi, setCopiedUpi] = useState(false);
   const [scanUpiInput, setScanUpiInput] = useState('');
   const [quickAmount, setQuickAmount] = useState('500');
 
@@ -99,8 +96,6 @@ const CustomerServicesPage = () => {
   // Lock body scroll when any modal is open
   useEffect(() => {
     const hasActiveModal = Boolean(
-      qrModalOpen ||
-      scanPayModalOpen ||
       sipModalOpen ||
       rewardsModalOpen ||
       quickTransferModalOpen
@@ -113,14 +108,12 @@ const CustomerServicesPage = () => {
     return () => {
       document.body.style.overflow = '';
     };
-  }, [qrModalOpen, scanPayModalOpen, sipModalOpen, rewardsModalOpen, quickTransferModalOpen]);
+  }, [sipModalOpen, rewardsModalOpen, quickTransferModalOpen]);
 
   // Handle Escape key
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
-        setQrModalOpen(false);
-        setScanPayModalOpen(false);
         setSipModalOpen(false);
         setRewardsModalOpen(false);
         setQuickTransferModalOpen(false);
@@ -254,8 +247,8 @@ const CustomerServicesPage = () => {
       badge: 'Zero Fee',
       badgeColor: 'cyan',
       actions: [
-        { label: 'Scan Camera', onClick: () => setScanPayModalOpen(true) },
-        { label: 'My QR Code', onClick: () => setQrModalOpen(true) }
+        { label: 'Scan Camera', onClick: () => window.dispatchEvent(new CustomEvent('open-qr-scanner')) },
+        { label: 'My QR Code', onClick: () => window.dispatchEvent(new CustomEvent('open-my-qr')) }
       ]
     },
     {
@@ -408,14 +401,14 @@ const CustomerServicesPage = () => {
     {
       id: 'verification_suite',
       category: 'banking',
-      title: 'KYC & Verification Suite',
-      desc: 'Instant verification for PAN, Aadhaar OTP, Bank Account, UPI VPA, GSTIN, DL, Passport & FASTag.',
+      title: 'KYC Verification',
+      desc: 'Unified PAN, Aadhaar OTP, Personal Details, and Bank Account KYC verification.',
       icon: ShieldCheckIcon,
       color: '#06B6D4',
-      badge: 'Instant KYC',
+      badge: 'KYC',
       badgeColor: 'cyan',
       actions: [
-        { label: 'Verify Documents', onClick: () => navigate('/app/verification') }
+        { label: 'Open KYC Verification', onClick: () => navigate('/app/kyc') }
       ]
     },
     {
@@ -525,7 +518,7 @@ const CustomerServicesPage = () => {
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <button
-              onClick={() => setScanPayModalOpen(true)}
+              onClick={() => window.dispatchEvent(new CustomEvent('open-qr-scanner'))}
               className="auth-button"
               style={{ width: 'auto', height: '36px', padding: '0 16px', fontSize: '12.5px', margin: 0, display: 'inline-flex', alignItems: 'center', gap: '6px' }}
             >
@@ -533,7 +526,7 @@ const CustomerServicesPage = () => {
               <span>Scan QR</span>
             </button>
             <button
-              onClick={() => setQrModalOpen(true)}
+              onClick={() => window.dispatchEvent(new CustomEvent('open-my-qr'))}
               className="auth-button secondary"
               style={{ width: 'auto', height: '36px', padding: '0 14px', fontSize: '12.5px', margin: 0 }}
             >
@@ -1080,261 +1073,6 @@ const CustomerServicesPage = () => {
                 style={{ width: '100%', height: '38px', fontSize: '13px', margin: 0 }}
               >
                 Close Rewards
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ========================================================= */}
-      {/* 5. MODAL: PHONEPE-STYLE MY QR MODAL                        */}
-      {/* ========================================================= */}
-      {qrModalOpen && (
-        <div
-          className="admin-land-modal-overlay"
-          onClick={() => setQrModalOpen(false)}
-          role="dialog"
-          aria-modal="true"
-        >
-          <div
-            className="admin-land-modal-container phonepe-my-qr-box"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px' }}>
-              <div style={{ fontSize: '18px', fontWeight: '900', color: '#FFFFFF', letterSpacing: '-0.3px' }}>
-                MY QR
-              </div>
-              <button
-                type="button"
-                onClick={() => setQrModalOpen(false)}
-                className="admin-land-modal-close-btn"
-                title="Close"
-              >
-                <XIcon size={16} />
-              </button>
-            </div>
-
-            <div className="phonepe-qr-bank-pill">
-              <div className="phonepe-qr-bank-logo">
-                <LandmarkIcon size={13} />
-              </div>
-              <div style={{ fontSize: '13px', fontWeight: '700', color: '#FFFFFF' }}>
-                {primaryBankName} •••• {primaryBankLast4}
-              </div>
-            </div>
-
-            <div style={{ textAlign: 'center', margin: '10px 0' }}>
-              <div className="phonepe-qr-white-card">
-                <div style={{ width: '200px', height: '200px', background: '#050D1B', borderRadius: '10px', padding: '12px', display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative' }}>
-                  <QrCodeIcon size={176} style={{ color: '#00D5FF' }} />
-                  <div className="phonepe-qr-center-badge">
-                    <span style={{ fontWeight: '900', fontSize: '20px', color: '#00D5FF' }}>A</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div className="phonepe-qr-vpa-row">
-              <span style={{ fontSize: '12px', color: '#A9BDD7' }}>UPI ID:</span>
-              <span style={{ fontSize: '13px', fontWeight: '700', color: '#00D5FF', fontFamily: 'monospace' }}>
-                {primaryUpi}
-              </span>
-              <button
-                type="button"
-                onClick={() => handleCopyUpi(primaryUpi)}
-                style={{ background: 'transparent', border: 'none', color: '#00E599', cursor: 'pointer', padding: '2px', display: 'flex' }}
-                title="Copy UPI ID"
-              >
-                {copiedUpi ? <CheckIcon size={15} /> : <CopyIcon size={15} />}
-              </button>
-            </div>
-
-            <div className="phonepe-qr-buttons-row">
-              <button
-                type="button"
-                onClick={() => showToast('QR Code image downloaded to your device!')}
-                className="auth-button secondary"
-                style={{ height: '42px', borderRadius: '12px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '8px', margin: 0, fontSize: '13px', fontWeight: '700' }}
-              >
-                <DownloadIcon size={16} />
-                <span>Download</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  handleCopyUpi(primaryUpi);
-                  showToast('Payment link copied to share!');
-                }}
-                className="auth-button secondary"
-                style={{ height: '42px', borderRadius: '12px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: '8px', margin: 0, fontSize: '13px', fontWeight: '700' }}
-              >
-                <ShareIcon size={16} />
-                <span>Share</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ========================================================= */}
-      {/* 6. MODAL: SCAN & PAY CAMERA SCANNER                       */}
-      {/* ========================================================= */}
-      {scanPayModalOpen && (
-        <div
-          className="admin-land-modal-overlay"
-          onClick={() => setScanPayModalOpen(false)}
-          role="dialog"
-          aria-modal="true"
-        >
-          <div
-            className="admin-land-modal-container"
-            style={{ maxWidth: '440px' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="admin-land-modal-header">
-              <div className="admin-land-modal-header-title">
-                <QrCodeIcon size={20} style={{ color: '#00A8FF' }} />
-                <h3 style={{ fontSize: '16px', fontWeight: '800', color: '#FFFFFF', margin: 0 }}>
-                  Scan Any QR & Pay
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setScanPayModalOpen(false)}
-                className="admin-land-modal-close-btn"
-                title="Close"
-              >
-                <XIcon size={16} />
-              </button>
-            </div>
-
-            <div className="admin-land-modal-body">
-              <div
-                style={{
-                  width: '100%',
-                  height: '170px',
-                  background: '#040B16',
-                  border: '2px dashed #00A8FF',
-                  borderRadius: '12px',
-                  position: 'relative',
-                  overflow: 'hidden',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  boxShadow: 'inset 0 0 20px rgba(0, 168, 255, 0.2)'
-                }}
-              >
-                <div style={{ position: 'absolute', top: '16px', left: '16px', width: '24px', height: '24px', borderTop: '3px solid #00D5FF', borderLeft: '3px solid #00D5FF' }} />
-                <div style={{ position: 'absolute', top: '16px', right: '16px', width: '24px', height: '24px', borderTop: '3px solid #00D5FF', borderRight: '3px solid #00D5FF' }} />
-                <div style={{ position: 'absolute', bottom: '16px', left: '16px', width: '24px', height: '24px', borderBottom: '3px solid #00D5FF', borderLeft: '3px solid #00D5FF' }} />
-                <div style={{ position: 'absolute', bottom: '16px', right: '16px', width: '24px', height: '24px', borderBottom: '3px solid #00D5FF', borderRight: '3px solid #00D5FF' }} />
-
-                <QrCodeIcon size={48} style={{ color: 'rgba(0, 213, 255, 0.4)', marginBottom: '8px' }} />
-                <div style={{ fontSize: '12.5px', fontWeight: '700', color: '#FFFFFF' }}>
-                  Point camera at any UPI QR Code
-                </div>
-                <div style={{ fontSize: '11px', color: '#64748B', marginTop: '2px' }}>
-                  Supports PhonePe, GPay, Paytm & BharatQR
-                </div>
-              </div>
-
-              <div style={{ marginTop: '14px', background: '#071426', border: '1px solid #17385D', borderRadius: '10px', padding: '12px' }}>
-                <label style={{ fontSize: '12px', color: '#A9BDD7', fontWeight: '600', display: 'block', marginBottom: '6px' }}>
-                  Or enter 10-Digit Mobile / UPI ID
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. 9876543210 or merchant@apnapay"
-                  value={scanUpiInput}
-                  onChange={(e) => setScanUpiInput(e.target.value)}
-                  style={{
-                    width: '100%',
-                    height: '40px',
-                    background: '#0B1B32',
-                    border: '1px solid #1E3A5F',
-                    borderRadius: '8px',
-                    padding: '0 12px',
-                    color: '#FFFFFF',
-                    fontSize: '13px',
-                    outline: 'none',
-                    boxSizing: 'border-box'
-                  }}
-                  autoFocus
-                />
-              </div>
-
-              <div style={{ marginTop: '12px' }}>
-                <label style={{ fontSize: '12px', color: '#A9BDD7', fontWeight: '600', display: 'block', marginBottom: '6px' }}>
-                  Transfer Amount (₹)
-                </label>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px', marginBottom: '8px' }}>
-                  {['100', '250', '500', '1000'].map((amt) => (
-                    <button
-                      key={amt}
-                      type="button"
-                      onClick={() => setQuickAmount(amt)}
-                      style={{
-                        padding: '8px 0',
-                        borderRadius: '8px',
-                        border: quickAmount === amt ? '1px solid #00A8FF' : '1px solid #17385D',
-                        background: quickAmount === amt ? 'rgba(0, 168, 255, 0.15)' : '#071426',
-                        color: quickAmount === amt ? '#00A8FF' : '#FFFFFF',
-                        fontWeight: '700',
-                        fontSize: '13px',
-                        cursor: 'pointer'
-                      }}
-                    >
-                      ₹{amt}
-                    </button>
-                  ))}
-                </div>
-                <input
-                  type="number"
-                  min="1"
-                  max="100000"
-                  placeholder="Or enter custom amount (₹)"
-                  value={quickAmount}
-                  onChange={(e) => setQuickAmount(e.target.value)}
-                  style={{
-                    width: '100%',
-                    height: '38px',
-                    background: '#0B1B32',
-                    border: '1px solid #1E3A5F',
-                    borderRadius: '8px',
-                    padding: '0 12px',
-                    color: '#FFFFFF',
-                    fontSize: '13px',
-                    fontWeight: '700',
-                    outline: 'none',
-                    boxSizing: 'border-box'
-                  }}
-                />
-              </div>
-            </div>
-
-            <div className="admin-land-modal-footer">
-              <button
-                type="button"
-                onClick={() => setScanPayModalOpen(false)}
-                className="auth-button secondary"
-                style={{ width: 'auto', padding: '0 16px', height: '38px', fontSize: '13px', margin: 0 }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setScanPayModalOpen(false);
-                  navigate('/app/transfers', {
-                    state: { payee: scanUpiInput.trim(), amount: quickAmount }
-                  });
-                }}
-                className="auth-button"
-                style={{ width: 'auto', padding: '0 20px', height: '38px', fontSize: '13px', margin: 0 }}
-              >
-                Proceed to Pay ₹{quickAmount || 0} →
               </button>
             </div>
           </div>

@@ -202,6 +202,10 @@ export default function KYCDetails({ kycId, onBack, onStatusUpdated }) {
   const isRejected = currentStatus === "rejected";
   const isUnderReview = currentStatus === "under_review" || currentStatus === "resubmission_requested";
   const isMobVerified = Boolean(mobile_verification?.is_verified || mobile_verification?.status === "Verified");
+  const allProviderChecksVerified =
+    String(kyc.pan_verification_status || "").toLowerCase() === "verified" &&
+    String(kyc.aadhaar_verification_status || "").toLowerCase() === "verified" &&
+    String(kyc.bank_verification_status || "").toLowerCase() === "verified";
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "20px" }}>
@@ -421,21 +425,28 @@ export default function KYCDetails({ kycId, onBack, onStatusUpdated }) {
             </div>
 
             <div style={{ display: "flex", justifyContent: "space-between", borderBottom: "1px solid #142847", paddingBottom: "8px" }}>
-              <span style={{ color: "#7a90b3" }}>Primary Document</span>
-              <strong style={{ color: "#ffffff" }}>{kyc.document_type}</strong>
+              <span style={{ color: "#7a90b3" }}>Application ID</span>
+              <strong style={{ color: "#ffffff" }}>{kyc.application_ref_id || `#KYC-${kyc.id}`}</strong>
             </div>
 
             <div style={{ display: "flex", justifyContent: "space-between", borderBottom: "1px solid #142847", paddingBottom: "8px" }}>
               <span style={{ color: "#7a90b3" }}>PAN Check Status</span>
-              <span style={{ color: "#34d399", fontWeight: "600", fontSize: "12px" }}>
-                {kyc.pan_verification_status || "Verified"}
+              <span style={{ color: String(kyc.pan_verification_status).toLowerCase() === "verified" ? "#34d399" : String(kyc.pan_verification_status).toLowerCase() === "failed" ? "#f87171" : "#fbbf24", fontWeight: "600", fontSize: "12px", textTransform: "uppercase" }}>
+                {kyc.pan_verification_status || "Pending"}
               </span>
             </div>
 
             <div style={{ display: "flex", justifyContent: "space-between", borderBottom: "1px solid #142847", paddingBottom: "8px" }}>
               <span style={{ color: "#7a90b3" }}>Aadhaar Status</span>
-              <span style={{ color: "#60a5fa", fontSize: "12px" }}>
-                {kyc.aadhaar_verification_status || "Verified via Authorized Gateway"}
+              <span style={{ color: String(kyc.aadhaar_verification_status).toLowerCase() === "verified" ? "#34d399" : String(kyc.aadhaar_verification_status).toLowerCase() === "failed" ? "#f87171" : "#fbbf24", fontWeight: "600", fontSize: "12px", textTransform: "uppercase" }}>
+                {kyc.aadhaar_verification_status || "Pending"}
+              </span>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "space-between", borderBottom: "1px solid #142847", paddingBottom: "8px" }}>
+              <span style={{ color: "#7a90b3" }}>Bank Account Check</span>
+              <span style={{ color: String(kyc.bank_verification_status).toLowerCase() === "verified" ? "#34d399" : String(kyc.bank_verification_status).toLowerCase() === "failed" ? "#f87171" : "#fbbf24", fontWeight: "600", fontSize: "12px", textTransform: "uppercase" }}>
+                {kyc.bank_verification_status || "Pending"}
               </span>
             </div>
 
@@ -619,23 +630,25 @@ export default function KYCDetails({ kycId, onBack, onStatusUpdated }) {
           <button
             type="button"
             onClick={() => setApproveModalOpen(true)}
-            disabled={actionLoading || isVerified}
+            disabled={actionLoading || isVerified || !allProviderChecksVerified}
+            title={!allProviderChecksVerified && !isVerified ? "All third-party provider checks (PAN, Aadhaar, Bank) must be Verified before approval." : "Approve KYC"}
             style={{
-              background: isVerified ? "#064e3b" : "linear-gradient(90deg, #10b981, #059669)",
-              color: "#ffffff",
+              background: isVerified ? "#064e3b" : !allProviderChecksVerified ? "#1e293b" : "linear-gradient(90deg, #10b981, #059669)",
+              color: !allProviderChecksVerified && !isVerified ? "#94a3b8" : "#ffffff",
               border: "none",
               padding: "10px 22px",
               borderRadius: "6px",
               fontWeight: "700",
               fontSize: "13px",
-              cursor: isVerified ? "default" : "pointer",
+              cursor: isVerified || !allProviderChecksVerified ? "not-allowed" : "pointer",
+              opacity: !allProviderChecksVerified && !isVerified ? 0.65 : 1,
               display: "inline-flex",
               alignItems: "center",
               gap: "6px",
-              boxShadow: isVerified ? "none" : "0 4px 12px rgba(16, 185, 129, 0.3)"
+              boxShadow: isVerified || !allProviderChecksVerified ? "none" : "0 4px 12px rgba(16, 185, 129, 0.3)"
             }}
           >
-            <Check size={16} /> {isVerified ? "Already Approved" : "Approve KYC"}
+            <Check size={16} /> {isVerified ? "Already Approved" : !allProviderChecksVerified ? "Provider Checks Required" : "Approve KYC"}
           </button>
         </div>
       </div>

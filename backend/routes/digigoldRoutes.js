@@ -14,6 +14,11 @@ const dgLimiter = rateLimit({
 
 router.use(authMiddleware);
 
+router.get('/market-rates', digigoldController.getMarketRates);
+router.get('/market-history', digigoldController.getMarketHistory);
+router.get('/sync-status', digigoldController.getSyncStatus);
+router.post('/sync', dgLimiter, digigoldController.syncMarketRates);
+
 router.get('/live-rate', digigoldController.getLiveRate);
 router.get('/account', digigoldController.getMyAccount);
 router.post('/register', dgLimiter, digigoldController.registerCustomer);

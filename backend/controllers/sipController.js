@@ -390,6 +390,64 @@ async function ensureSipSchema() {
             )
         `);
 
+        // 7. Extend user_investment_accounts with full Video-Step 7/8/9 KYC fields
+        const videoKycColsToAdd = [
+            ["applicant_type", "VARCHAR(20) NULL"],
+            ["email", "VARCHAR(150) NULL"],
+            ["gender", "VARCHAR(20) NULL"],
+            ["father_name", "VARCHAR(150) NULL"],
+            ["annual_income", "VARCHAR(60) NULL"],
+            ["marital_status", "VARCHAR(20) NULL"],
+            ["pep_declared", "TINYINT(1) NOT NULL DEFAULT 1"],
+            ["indian_resident_declared", "TINYINT(1) NOT NULL DEFAULT 1"],
+            ["mobile_declared", "TINYINT(1) NOT NULL DEFAULT 1"],
+            ["nominee_mode", "VARCHAR(20) NOT NULL DEFAULT 'later'"],
+            ["nominees_json", "JSON NULL"],
+            ["otp_verified", "TINYINT(1) NOT NULL DEFAULT 0"],
+            ["otp_verified_at", "DATETIME NULL"]
+        ];
+        try {
+            const [accCols] = await db.execute("DESCRIBE user_investment_accounts");
+            const existingAccCols = accCols.map((c) => c.Field);
+            for (const [colName, colDef] of videoKycColsToAdd) {
+                if (!existingAccCols.includes(colName)) {
+                    await db.execute(`ALTER TABLE user_investment_accounts ADD COLUMN ${colName} ${colDef}`);
+                }
+            }
+        } catch (_) { }
+
+        // 8. Ensure hashed OTP verification table for SIP KYC Step 9
+        await db.execute(`
+            CREATE TABLE IF NOT EXISTS sip_kyc_otps (
+              id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+              user_id BIGINT UNSIGNED NOT NULL UNIQUE,
+              otp_hash VARCHAR(64) NOT NULL,
+              expires_at DATETIME NOT NULL,
+              resend_available_at DATETIME NOT NULL,
+              attempts TINYINT UNSIGNED NOT NULL DEFAULT 0,
+              verified TINYINT(1) NOT NULL DEFAULT 0,
+              updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+            )
+        `);
+
+        // 9. Extend sip_plans with Demo AutoPay & SIP Day tracking
+        const sipPlanColsToAdd = [
+            ["debit_day", "TINYINT UNSIGNED NULL"],
+            ["autopay_status", "VARCHAR(30) NULL DEFAULT 'active'"],
+            ["autopay_mandate_ref", "VARCHAR(80) NULL"],
+            ["order_reference", "VARCHAR(80) NULL"],
+            ["is_demo", "TINYINT(1) NOT NULL DEFAULT 1"]
+        ];
+        try {
+            const [spCols] = await db.execute("DESCRIBE sip_plans");
+            const existingSpCols = spCols.map((c) => c.Field);
+            for (const [colName, colDef] of sipPlanColsToAdd) {
+                if (!existingSpCols.includes(colName)) {
+                    await db.execute(`ALTER TABLE sip_plans ADD COLUMN ${colName} ${colDef}`);
+                }
+            }
+        } catch (_) { }
+
         schemaInitialized = true;
     } catch (err) {
         // silent if db not started yet
@@ -759,8 +817,9 @@ exports.createSIP = async (req, res) => {
         }
 
         // Enforce Mutual Fund KYC verification when starting a provider/sandbox SIP
+        const isDemoFlow = Boolean(req.body.is_demo) || payment_source === "demo_autopay";
         const [kycAcc] = await connection.execute(
-            `SELECT kyc_status FROM user_investment_accounts WHERE user_id = ? LIMIT 1`,
+            `SELECT kyc_status, otp_verified FROM user_investment_accounts WHERE user_id = ? LIMIT 1`,
             [userId]
         );
         const kycSt = String(kycAcc[0]?.kyc_status || "NOT_STARTED").toUpperCase();
@@ -773,6 +832,14 @@ exports.createSIP = async (req, res) => {
                 message: "Complete Mutual Fund PAN & KYC onboarding before creating an investment."
             });
         }
+        if (isDemoFlow && !Number(kycAcc[0]?.otp_verified)) {
+            await connection.rollback();
+            return res.status(403).json({
+                success: false,
+                code: "OTP_REQUIRED",
+                message: "Complete mobile OTP security verification before starting SIP AutoPay."
+            });
+        }
 
         if (amount < Number(products[0].minimum_investment)) {
             await connection.rollback();
@@ -783,8 +850,38 @@ exports.createSIP = async (req, res) => {
             });
         }
 
+        // Prevent duplicate accidental Demo SIP submissions within 15 seconds for identical product/amount/start_date
+        if (isDemoFlow && req.body.idempotency_key) {
+            const [dupOrders] = await connection.execute(
+                `SELECT io.id, io.sip_plan_id, io.order_reference, io.payment_status, io.order_status, sp.status AS sip_status, sp.next_due_date, sp.autopay_mandate_ref
+                 FROM investment_orders io
+                 LEFT JOIN sip_plans sp ON sp.id = io.sip_plan_id
+                 WHERE io.user_id = ? AND io.idempotency_key = ? LIMIT 1`,
+                [userId, String(req.body.idempotency_key)]
+            );
+            if (dupOrders.length) {
+                await connection.rollback();
+                return res.json({
+                    success: true,
+                    idempotent: true,
+                    message: "Duplicate submission prevented; returning existing demo SIP order.",
+                    data: {
+                        sip_plan_id: dupOrders[0].sip_plan_id,
+                        order_reference: dupOrders[0].order_reference,
+                        transaction_reference: dupOrders[0].order_reference,
+                        autopay_mandate_ref: dupOrders[0].autopay_mandate_ref,
+                        next_due_date: dupOrders[0].next_due_date,
+                        status: dupOrders[0].sip_status || "active",
+                        is_demo: true
+                    }
+                });
+            }
+        }
+
         // If paying first installment from Wallet, verify MPIN + deduct balance atomically
-        if (payment_source === "wallet") {
+        // IMPORTANT: In Demo AutoPay mode (`payment_source === 'demo_autopay'` or `is_demo === true`),
+        // NO real wallet money or external bank charge is debited.
+        if (!isDemoFlow && payment_source === "wallet") {
             const mpinCheck = await verifyUserMpin(userId, req.body.mpin, connection);
             if (!mpinCheck.ok) {
                 await connection.rollback();
@@ -815,7 +912,7 @@ exports.createSIP = async (req, res) => {
                 `UPDATE wallets SET available_balance = available_balance - ? WHERE id = ?`,
                 [amount, wRows[0].id]
             );
-        } else if (payment_source === "razorpay") {
+        } else if (!isDemoFlow && payment_source === "razorpay") {
             const verified = await razorpayService.verifyAndLockOrder({
                 userId,
                 razorpay_order_id: req.body.razorpay_order_id,
@@ -835,8 +932,24 @@ exports.createSIP = async (req, res) => {
             });
         }
 
+        const requestedDemoOutcome = String(req.body.demo_outcome || "success").toLowerCase();
+        const demoOutcome = isDemoFlow && ["success", "pending", "failed"].includes(requestedDemoOutcome)
+            ? requestedDemoOutcome
+            : "success";
+        const planStatus = demoOutcome === "pending" ? "pending" : demoOutcome === "failed" ? "failed" : "active";
+        const autopayStatus = demoOutcome === "pending" ? "pending_approval" : demoOutcome === "failed" ? "failed" : "active";
+        const mandateRef = (isDemoFlow || (typeof payment_source === "string" && payment_source.startsWith("bank:")))
+            ? makeReference("MND-DEMO")
+            : null;
+        const firstTxnRef = (payment_source || isDemoFlow) ? makeReference("SIPORD") : null;
+        const parsedDebitDay = Number(debit_day) >= 1 && Number(debit_day) <= 28
+            ? Number(debit_day)
+            : startDate.getUTCDate();
+
         // Create SIP plan
-        const nextDueForPlan = payment_source && dueDates.length > 1 ? dueDates[1] : dueDates[0];
+        const nextDueForPlan = (demoOutcome === "success" && (payment_source || isDemoFlow) && dueDates.length > 1)
+            ? dueDates[1]
+            : dueDates[0];
         const [planResult] = await connection.execute(
             `INSERT INTO sip_plans (
                 user_id,
@@ -846,9 +959,14 @@ exports.createSIP = async (req, res) => {
                 start_date,
                 next_due_date,
                 end_date,
+                debit_day,
+                autopay_status,
+                autopay_mandate_ref,
+                order_reference,
+                is_demo,
                 status
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'active')`,
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
                 userId,
                 productId,
@@ -856,16 +974,24 @@ exports.createSIP = async (req, res) => {
                 frequency,
                 effectiveStartStr,
                 nextDueForPlan,
-                end_date || null
+                end_date || null,
+                parsedDebitDay,
+                autopayStatus,
+                mandateRef,
+                firstTxnRef,
+                isDemoFlow ? 1 : 0,
+                planStatus
             ]
         );
 
         const planId = planResult.insertId;
-        const firstTxnRef = payment_source ? makeReference("SIPTXN") : null;
 
         // Create installments
         for (let i = 0; i < dueDates.length; i++) {
-            const isFirstPaid = i === 0 && Boolean(payment_source);
+            const isFirst = i === 0 && (Boolean(payment_source) || isDemoFlow);
+            const instStatus = isFirst
+                ? (demoOutcome === "success" ? "paid" : demoOutcome === "pending" ? "pending" : "failed")
+                : "upcoming";
             const [instRes] = await connection.execute(
                 `INSERT INTO sip_installments (
                     sip_plan_id,
@@ -881,12 +1007,12 @@ exports.createSIP = async (req, res) => {
                     i + 1,
                     dueDates[i],
                     amount,
-                    isFirstPaid ? "paid" : "upcoming",
-                    isFirstPaid ? new Date() : null
+                    instStatus,
+                    isFirst && demoOutcome === "success" ? new Date() : null
                 ]
             );
 
-            if (isFirstPaid) {
+            if (isFirst) {
                 await connection.execute(
                     `INSERT INTO sip_transactions (
                         sip_plan_id,
@@ -894,36 +1020,48 @@ exports.createSIP = async (req, res) => {
                         transaction_reference,
                         amount,
                         status
-                    ) VALUES (?, ?, ?, ?, 'success')`,
-                    [planId, instRes.insertId, firstTxnRef, amount]
+                    ) VALUES (?, ?, ?, ?, ?)`,
+                    [planId, instRes.insertId, firstTxnRef, amount, demoOutcome]
                 );
             }
         }
 
-        // If bank UPI autopay was selected, register active mandate
-        if (typeof payment_source === "string" && payment_source.startsWith("bank:")) {
-            const bankId = Number(payment_source.split(":")[1]);
+        // Register UPI AutoPay mandate (Demo / Bank)
+        if (mandateRef) {
+            const bankId = (typeof payment_source === "string" && payment_source.startsWith("bank:"))
+                ? Number(payment_source.split(":")[1])
+                : null;
             await connection.execute(
                 `INSERT INTO sip_mandates (
                     user_id, sip_plan_id, mandate_reference, mandate_type, bank_account_id, maximum_amount, status
-                ) VALUES (?, ?, ?, 'upi_autopay', ?, ?, 'active')`,
-                [userId, planId, makeReference("MND"), Number.isSafeInteger(bankId) ? bankId : null, amount]
+                ) VALUES (?, ?, ?, 'upi_autopay', ?, ?, ?)`,
+                [
+                    userId,
+                    planId,
+                    mandateRef,
+                    Number.isSafeInteger(bankId) ? bankId : null,
+                    amount,
+                    demoOutcome === "failed" ? "failed" : demoOutcome === "pending" ? "pending" : "active"
+                ]
             );
         }
 
-        // Create investment_orders & allotment record for first paid installment
-        if (payment_source) {
+        // Create investment_orders & allotment record for first installment
+        if (payment_source || isDemoFlow) {
             const sandboxOrder = mfProvider.submitSandboxOrder({
                 amount,
                 nav: products[0].nav,
                 isLumpsum: false
             });
+            const payStatus = demoOutcome === "pending" ? "PAYMENT_PENDING" : demoOutcome === "failed" ? "PAYMENT_FAILED" : "PAYMENT_SUCCESS";
+            const ordStatus = demoOutcome === "pending" ? "PENDING" : demoOutcome === "failed" ? "FAILED" : "ALLOTTED";
+            const recStatus = demoOutcome === "pending" ? "pending" : demoOutcome === "failed" ? "failed" : "completed";
             await connection.execute(
                 `INSERT INTO investment_orders (
                     user_id, product_id, sip_plan_id, order_type, amount, provider_reference,
-                    order_reference, investment_type, payment_method, payment_status, order_status,
-                    applicable_nav, allotted_units, allotment_date, status
-                ) VALUES (?, ?, ?, 'sip', ?, ?, ?, 'sip', ?, 'PAYMENT_SUCCESS', 'ALLOTTED', ?, ?, ?, 'completed')`,
+                    order_reference, investment_type, payment_method, mandate_reference, payment_status, order_status,
+                    applicable_nav, allotted_units, allotment_date, failure_reason, idempotency_key, status
+                ) VALUES (?, ?, ?, 'sip', ?, ?, ?, 'sip', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                 [
                     userId,
                     productId,
@@ -931,45 +1069,71 @@ exports.createSIP = async (req, res) => {
                     amount,
                     sandboxOrder.providerOrderReference,
                     firstTxnRef,
-                    payment_source,
+                    payment_source || "demo_autopay",
+                    mandateRef,
+                    payStatus,
+                    ordStatus,
                     sandboxOrder.applicableNav,
-                    sandboxOrder.allottedUnits,
-                    sandboxOrder.allotmentDate
+                    demoOutcome === "success" ? sandboxOrder.allottedUnits : 0,
+                    demoOutcome === "success" ? sandboxOrder.allotmentDate : null,
+                    demoOutcome === "failed" ? "Simulated Demo AutoPay authorization failure" : null,
+                    req.body.idempotency_key ? String(req.body.idempotency_key) : null,
+                    recStatus
                 ]
             );
         }
 
         await connection.execute(
             `INSERT INTO mf_audit_logs (user_id, entity_type, entity_id, action, details)
-             VALUES (?, 'sip_plan', ?, 'SIP_CREATED', ?)`,
-            [userId, String(planId), `${frequency} SIP of ₹${amount} in ${products[0].product_name}`]
+             VALUES (?, 'sip_plan', ?, ?, ?)`,
+            [
+                userId,
+                String(planId),
+                `SIP_${demoOutcome.toUpperCase()}`,
+                `${isDemoFlow ? "[DEMO] " : ""}${frequency} SIP of ₹${amount} in ${products[0].product_name}`
+            ]
         ).catch(() => { });
 
         await connection.commit();
 
         NotificationService.notify({
             userId,
-            title: "Demo SIP Registered",
-            message: `${frequency.toUpperCase()} SIP of ₹${amount} started in ${products[0].product_name} (Sandbox).`,
+            title: demoOutcome === "pending"
+                ? "Demo SIP Mandate Pending"
+                : demoOutcome === "failed"
+                    ? "Demo SIP Payment Failed"
+                    : "Demo SIP Registered",
+            message: `${frequency.toUpperCase()} SIP of ₹${amount} in ${products[0].product_name} (${demoOutcome.toUpperCase()} • Demo).`,
             category: "wealth",
-            type: "success"
+            type: demoOutcome === "failed" ? "warning" : "success"
         }).catch(() => { });
 
         return res.status(201).json({
             success: true,
-            message: "SIP plan created successfully",
+            message: demoOutcome === "pending"
+                ? "Demo SIP payment is pending AutoPay confirmation"
+                : demoOutcome === "failed"
+                    ? "Demo SIP payment simulation failed"
+                    : "Demo SIP plan created successfully",
             data: {
                 sip_plan_id: planId,
                 user_id: userId,
                 product_id: productId,
+                product_name: products[0].product_name,
+                provider_name: products[0].provider_name,
                 installment_amount: amount,
                 frequency,
+                debit_day: parsedDebitDay,
                 start_date: effectiveStartStr,
                 end_date: end_date || null,
                 total_installments: total,
                 next_due_date: nextDueForPlan,
+                order_reference: firstTxnRef,
                 transaction_reference: firstTxnRef,
-                status: "active"
+                autopay_mandate_ref: mandateRef,
+                autopay_status: autopayStatus,
+                is_demo: isDemoFlow,
+                status: planStatus
             }
         });
 
@@ -1984,6 +2148,24 @@ exports.getPortfolio = async (req, res) => {
         const totalGainLoss = currentValue - totalInvested;
         const absoluteReturnPct = totalInvested > 0 ? (totalGainLoss / totalInvested) * 100 : 0;
 
+        // SIP plan summary counts & next SIP date from MySQL
+        const [sipSummaryRows] = await db.execute(
+            `SELECT status, installment_amount, next_due_date FROM sip_plans WHERE user_id = ?`,
+            [userId]
+        );
+        const totalSips = sipSummaryRows.length;
+        const activeSips = sipSummaryRows.filter((s) => s.status === "active").length;
+        const pendingSips = sipSummaryRows.filter((s) => s.status === "pending").length;
+        const failedSips = sipSummaryRows.filter((s) => s.status === "failed").length;
+        const pausedSips = sipSummaryRows.filter((s) => s.status === "paused").length;
+        const monthlyCommitment = sipSummaryRows
+            .filter((s) => s.status === "active")
+            .reduce((sum, s) => sum + Number(s.installment_amount || 0), 0);
+        const upcomingDates = sipSummaryRows
+            .filter((s) => (s.status === "active" || s.status === "pending") && s.next_due_date)
+            .map((s) => String(s.next_due_date).slice(0, 10))
+            .sort();
+
         return res.json({
             success: true,
             provider: mfProvider.getIntegrationHealth(),
@@ -1992,6 +2174,14 @@ exports.getPortfolio = async (req, res) => {
                 current_value: Number(currentValue.toFixed(2)),
                 total_gain_loss: Number(totalGainLoss.toFixed(2)),
                 absolute_return_pct: Number(absoluteReturnPct.toFixed(2)),
+                total_sips: totalSips,
+                active_sips: activeSips,
+                pending_sips: pendingSips,
+                failed_sips: failedSips,
+                paused_sips: pausedSips,
+                completed_investments_count: orders.length,
+                next_sip_date: upcomingDates[0] || null,
+                monthly_sip_commitment: Number(monthlyCommitment.toFixed(2)),
                 holdings: Array.from(holdingsMap.values()).map((h) => ({
                     ...h,
                     invested_amount: Number(h.invested_amount.toFixed(2)),
@@ -2142,6 +2332,416 @@ exports.createRazorpayOrder = async (req, res) => {
             success: false,
             message: error.message || "Unable to create Razorpay SIP payment order."
         });
+    }
+};
+
+// =====================================
+// 22. VIDEO STEP 7 & 8: ADDITIONAL PERSONAL DETAILS & NOMINEES
+// =====================================
+const SIP_OTP_PEPPER = process.env.JWT_SECRET || "apnapay_sip_kyc_otp_salt";
+const ALLOWED_ANNUAL_INCOMES = [
+    "Less Than 1 Lakh",
+    "1 Lakh - 5 Lakhs",
+    "5 Lakhs - 10 Lakhs",
+    "10 Lakhs - 15 Lakhs",
+    "15 Lakhs - 25 Lakhs",
+    "25 Lakhs - 50 Lakhs",
+    "50 Lakhs - 1 Crore",
+    "More Than 1 Crore"
+];
+
+exports.saveSipKycDetails = async (req, res) => {
+    try {
+        await ensureSipSchema();
+        const userId = Number(req.user?.userId || req.user?.id);
+        if (!Number.isSafeInteger(userId) || userId <= 0) {
+            return res.status(401).json({ success: false, message: "Unauthorized access." });
+        }
+
+        const [existingRows] = await db.execute(
+            `SELECT * FROM user_investment_accounts WHERE user_id = ? LIMIT 1`,
+            [userId]
+        );
+        if (!existingRows.length || !existingRows[0].pan_number) {
+            return res.status(400).json({
+                success: false,
+                message: "Please verify and confirm your PAN number first."
+            });
+        }
+        const current = existingRows[0];
+
+        // Determine which section(s) are being updated
+        const hasPersonalPayload =
+            req.body.investor_name !== undefined ||
+            req.body.dob !== undefined ||
+            req.body.gender !== undefined ||
+            req.body.father_name !== undefined ||
+            req.body.annual_income !== undefined ||
+            req.body.marital_status !== undefined ||
+            req.body.email !== undefined;
+
+        const hasNomineePayload =
+            req.body.nominee_mode !== undefined ||
+            req.body.nominees !== undefined;
+
+        if (!hasPersonalPayload && !hasNomineePayload) {
+            return res.status(400).json({
+                success: false,
+                message: "No KYC profile or nominee data provided."
+            });
+        }
+
+        let investorName = current.investor_name;
+        let applicantType = current.applicant_type || "Self";
+        let email = current.email;
+        let dob = current.dob ? String(current.dob).slice(0, 10) : null;
+        let gender = current.gender;
+        let fatherName = current.father_name;
+        let annualIncome = current.annual_income;
+        let maritalStatus = current.marital_status;
+        let pepDeclared = current.pep_declared !== undefined ? Boolean(current.pep_declared) : true;
+        let indianResidentDeclared = current.indian_resident_declared !== undefined ? Boolean(current.indian_resident_declared) : true;
+        let mobileDeclared = current.mobile_declared !== undefined ? Boolean(current.mobile_declared) : true;
+
+        if (hasPersonalPayload) {
+            investorName = String(req.body.investor_name || "").trim();
+            applicantType = ["Self", "Other"].includes(String(req.body.applicant_type || "Self"))
+                ? String(req.body.applicant_type || "Self")
+                : "Self";
+            email = String(req.body.email || "").trim().toLowerCase();
+            dob = String(req.body.dob || "").trim();
+            gender = String(req.body.gender || "").trim();
+            fatherName = String(req.body.father_name || "").trim();
+            annualIncome = String(req.body.annual_income || "").trim();
+            maritalStatus = String(req.body.marital_status || "").trim().toUpperCase();
+            pepDeclared = Boolean(req.body.pep_declared);
+            indianResidentDeclared = Boolean(req.body.indian_resident_declared);
+            mobileDeclared = Boolean(req.body.mobile_declared);
+
+            if (investorName.length < 2) {
+                return res.status(400).json({ success: false, message: "Name as on PAN Card must be at least 2 characters." });
+            }
+            if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+                return res.status(400).json({ success: false, message: "Please provide a valid email address." });
+            }
+            const parsedDob = parseDate(dob);
+            if (!parsedDob) {
+                return res.status(400).json({ success: false, message: "Please provide a valid Date of Birth (YYYY-MM-DD)." });
+            }
+            const now = new Date();
+            const ageYears = (now.getTime() - parsedDob.getTime()) / (365.25 * 24 * 60 * 60 * 1000);
+            if (ageYears < 18 || ageYears > 110) {
+                return res.status(400).json({ success: false, message: "Applicant must be between 18 and 110 years old." });
+            }
+            if (!["Male", "Female", "Other"].includes(gender)) {
+                return res.status(400).json({ success: false, message: "Please select a valid gender." });
+            }
+            if (fatherName.length < 2) {
+                return res.status(400).json({ success: false, message: "Father's name is required (at least 2 characters)." });
+            }
+            if (!ALLOWED_ANNUAL_INCOMES.includes(annualIncome)) {
+                return res.status(400).json({ success: false, message: "Please select a valid annual income slab." });
+            }
+            if (!["MARRIED", "UNMARRIED", "OTHERS"].includes(maritalStatus)) {
+                return res.status(400).json({ success: false, message: "Please select a valid marital status." });
+            }
+            if (!pepDeclared || !indianResidentDeclared || !mobileDeclared) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Please accept all KYC & tax residency declarations before proceeding."
+                });
+            }
+        }
+
+        let nomineeMode = current.nominee_mode || "later";
+        let nomineesJson = current.nominees_json;
+        let primaryNomineeName = current.nominee_name;
+        let primaryNomineeRelation = current.nominee_relation;
+
+        if (hasNomineePayload) {
+            nomineeMode = String(req.body.nominee_mode || "later").toLowerCase() === "now" ? "now" : "later";
+            if (nomineeMode === "now") {
+                const rawList = Array.isArray(req.body.nominees) ? req.body.nominees : [];
+                if (rawList.length < 1 || rawList.length > 3) {
+                    return res.status(400).json({
+                        success: false,
+                        message: "Please add between 1 and 3 nominees, or choose 'Add nominee later'."
+                    });
+                }
+                let totalPct = 0;
+                const cleanNominees = [];
+                for (let i = 0; i < rawList.length; i++) {
+                    const item = rawList[i] || {};
+                    const nName = String(item.name || "").trim();
+                    const nRelation = String(item.relation || "").trim();
+                    const nAgeGroup = item.age_group === "under_18" ? "under_18" : "over_18";
+                    const nGuardian = String(item.guardian_name || "").trim();
+                    const nPct = Number(item.percentage);
+
+                    if (nName.length < 2) {
+                        return res.status(400).json({ success: false, message: `Nominee #${i + 1}: Full name is required.` });
+                    }
+                    if (!nRelation) {
+                        return res.status(400).json({ success: false, message: `Nominee #${i + 1}: Relation is required.` });
+                    }
+                    if (nAgeGroup === "under_18" && nGuardian.length < 2) {
+                        return res.status(400).json({ success: false, message: `Nominee #${i + 1}: Guardian name is required for minor nominees.` });
+                    }
+                    if (!Number.isFinite(nPct) || nPct <= 0 || nPct > 100) {
+                        return res.status(400).json({ success: false, message: `Nominee #${i + 1}: Allocation percentage must be between 1 and 100.` });
+                    }
+                    totalPct += nPct;
+                    cleanNominees.push({
+                        name: nName,
+                        relation: nRelation,
+                        age_group: nAgeGroup,
+                        guardian_name: nAgeGroup === "under_18" ? nGuardian : "",
+                        percentage: nPct
+                    });
+                }
+                if (Math.round(totalPct) !== 100) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Total nominee allocation must equal 100% (currently ${totalPct}%).`
+                    });
+                }
+                nomineesJson = JSON.stringify(cleanNominees);
+                primaryNomineeName = cleanNominees[0].name;
+                primaryNomineeRelation = cleanNominees[0].relation;
+            } else {
+                nomineesJson = JSON.stringify([]);
+                primaryNomineeName = null;
+                primaryNomineeRelation = null;
+            }
+        }
+
+        await db.execute(
+            `UPDATE user_investment_accounts
+             SET investor_name = ?,
+                 applicant_type = ?,
+                 email = ?,
+                 dob = ?,
+                 gender = ?,
+                 father_name = ?,
+                 annual_income = ?,
+                 marital_status = ?,
+                 pep_declared = ?,
+                 indian_resident_declared = ?,
+                 mobile_declared = ?,
+                 nominee_mode = ?,
+                 nominees_json = ?,
+                 nominee_name = ?,
+                 nominee_relation = ?
+             WHERE user_id = ?`,
+            [
+                investorName,
+                applicantType,
+                email,
+                dob,
+                gender,
+                fatherName,
+                annualIncome,
+                maritalStatus,
+                pepDeclared ? 1 : 0,
+                indianResidentDeclared ? 1 : 0,
+                mobileDeclared ? 1 : 0,
+                nomineeMode,
+                typeof nomineesJson === "string" ? nomineesJson : JSON.stringify(nomineesJson || []),
+                primaryNomineeName,
+                primaryNomineeRelation,
+                userId
+            ]
+        );
+
+        const [updated] = await db.execute(
+            `SELECT * FROM user_investment_accounts WHERE user_id = ? LIMIT 1`,
+            [userId]
+        );
+        return res.json({
+            success: true,
+            message: hasNomineePayload ? "Nominee details saved successfully." : "Personal KYC details saved successfully.",
+            data: updated[0]
+        });
+    } catch (error) {
+        console.error("Save SIP KYC details error:", error);
+        return res.status(500).json({ success: false, message: "Unable to save KYC details." });
+    }
+};
+
+// =====================================
+// 23. VIDEO STEP 9: SECURITY VERIFICATION (HASHED DEMO OTP)
+// =====================================
+exports.sendSipKycOtp = async (req, res) => {
+    try {
+        await ensureSipSchema();
+        const nodeCrypto = require("crypto");
+        const userId = Number(req.user?.userId || req.user?.id);
+        if (!Number.isSafeInteger(userId) || userId <= 0) {
+            return res.status(401).json({ success: false, message: "Unauthorized access." });
+        }
+
+        const [users] = await db.execute(
+            `SELECT id, phone, full_name FROM users WHERE id = ? LIMIT 1`,
+            [userId]
+        );
+        if (!users.length) {
+            return res.status(404).json({ success: false, message: "User not found." });
+        }
+
+        // Enforce 30-second resend cooldown
+        const [existingOtp] = await db.execute(
+            `SELECT resend_available_at FROM sip_kyc_otps WHERE user_id = ? LIMIT 1`,
+            [userId]
+        );
+        if (existingOtp.length && existingOtp[0].resend_available_at) {
+            const availMs = new Date(existingOtp[0].resend_available_at).getTime();
+            const nowMs = Date.now();
+            if (availMs > nowMs) {
+                const waitSec = Math.ceil((availMs - nowMs) / 1000);
+                return res.status(429).json({
+                    success: false,
+                    code: "OTP_COOLDOWN",
+                    retryAfterSeconds: waitSec,
+                    message: `Please wait ${waitSec}s before requesting another OTP.`
+                });
+            }
+        }
+
+        const otp = String(nodeCrypto.randomInt(100000, 999999));
+        const otpHash = nodeCrypto
+            .createHash("sha256")
+            .update(`${userId}:${otp}:${SIP_OTP_PEPPER}`)
+            .digest("hex");
+
+        const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+        const resendAvailableAt = new Date(Date.now() + 30 * 1000);
+
+        await db.execute(
+            `INSERT INTO sip_kyc_otps (user_id, otp_hash, expires_at, resend_available_at, attempts, verified)
+             VALUES (?, ?, ?, ?, 0, 0)
+             ON DUPLICATE KEY UPDATE
+                otp_hash = VALUES(otp_hash),
+                expires_at = VALUES(expires_at),
+                resend_available_at = VALUES(resend_available_at),
+                attempts = 0,
+                verified = 0`,
+            [userId, otpHash, expiresAt, resendAvailableAt]
+        );
+
+        const rawPhone = String(users[0].phone || "");
+        const maskedPhone = rawPhone.length >= 4 ? `XXXXXX${rawPhone.slice(-4)}` : "registered mobile";
+
+        return res.json({
+            success: true,
+            message: `Demo security verification OTP sent to ${maskedPhone}`,
+            data: {
+                maskedPhone,
+                cooldownSeconds: 30,
+                expiresInSeconds: 300,
+                demoMode: true,
+                demoOtpNotice: otp
+            }
+        });
+    } catch (error) {
+        console.error("Send SIP KYC OTP error:", error);
+        return res.status(500).json({ success: false, message: "Unable to send security verification OTP." });
+    }
+};
+
+exports.verifySipKycOtp = async (req, res) => {
+    try {
+        await ensureSipSchema();
+        const nodeCrypto = require("crypto");
+        const userId = Number(req.user?.userId || req.user?.id);
+        if (!Number.isSafeInteger(userId) || userId <= 0) {
+            return res.status(401).json({ success: false, message: "Unauthorized access." });
+        }
+
+        const otpInput = String(req.body?.otp || "").trim();
+        if (!/^\d{5,6}$/.test(otpInput)) {
+            return res.status(400).json({
+                success: false,
+                message: "Please enter the valid 6-digit security verification OTP."
+            });
+        }
+
+        const [otpRows] = await db.execute(
+            `SELECT * FROM sip_kyc_otps WHERE user_id = ? LIMIT 1`,
+            [userId]
+        );
+        if (!otpRows.length) {
+            return res.status(400).json({
+                success: false,
+                code: "OTP_NOT_FOUND",
+                message: "No active OTP found. Please request a new OTP."
+            });
+        }
+
+        const record = otpRows[0];
+        if (new Date(record.expires_at).getTime() < Date.now()) {
+            return res.status(400).json({
+                success: false,
+                code: "OTP_EXPIRED",
+                message: "This OTP has expired. Please tap Resend OTP to get a new code."
+            });
+        }
+        if (Number(record.attempts || 0) >= 5) {
+            return res.status(429).json({
+                success: false,
+                code: "OTP_ATTEMPTS_EXCEEDED",
+                message: "Maximum incorrect OTP attempts reached. Please request a new OTP."
+            });
+        }
+
+        const expectedHash = nodeCrypto
+            .createHash("sha256")
+            .update(`${userId}:${otpInput}:${SIP_OTP_PEPPER}`)
+            .digest("hex");
+
+        const matches = nodeCrypto.timingSafeEqual(
+            Buffer.from(String(record.otp_hash)),
+            Buffer.from(expectedHash)
+        );
+
+        if (!matches) {
+            const nextAttempts = Number(record.attempts || 0) + 1;
+            await db.execute(
+                `UPDATE sip_kyc_otps SET attempts = ? WHERE user_id = ?`,
+                [nextAttempts, userId]
+            );
+            return res.status(400).json({
+                success: false,
+                code: "OTP_INVALID",
+                remainingAttempts: Math.max(0, 5 - nextAttempts),
+                message: `Incorrect OTP. ${Math.max(0, 5 - nextAttempts)} attempts remaining.`
+            });
+        }
+
+        await db.execute(`UPDATE sip_kyc_otps SET verified = 1 WHERE user_id = ?`, [userId]);
+        await db.execute(
+            `UPDATE user_investment_accounts
+             SET otp_verified = 1, otp_verified_at = NOW(), kyc_status = 'VERIFIED'
+             WHERE user_id = ?`,
+            [userId]
+        );
+
+        await db.execute(
+            `INSERT INTO mf_audit_logs (user_id, entity_type, entity_id, action, details)
+             VALUES (?, 'kyc', ?, 'KYC_OTP_VERIFIED', 'Demo Mutual Fund KYC OTP security verification completed')`,
+            [userId, String(userId)]
+        ).catch(() => { });
+
+        return res.json({
+            success: true,
+            message: "Your details have been submitted!",
+            data: {
+                otp_verified: true,
+                kyc_status: "VERIFIED"
+            }
+        });
+    } catch (error) {
+        console.error("Verify SIP KYC OTP error:", error);
+        return res.status(500).json({ success: false, message: "Unable to verify OTP." });
     }
 };
 

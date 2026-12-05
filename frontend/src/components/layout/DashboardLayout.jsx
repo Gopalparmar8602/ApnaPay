@@ -4,6 +4,8 @@ import { useAuth } from '../../context/AuthContext';
 import walletService from '../../services/walletService';
 import BackButton from '../BackButton';
 import NotificationDropdown from '../NotificationDropdown';
+import MyQrModal from '../qr/MyQrModal';
+import ScanPayModal from '../qr/ScanPayModal';
 import {
   ShieldIcon,
   HomeIcon,
@@ -48,6 +50,27 @@ const DashboardLayout = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [globalScannerOpen, setGlobalScannerOpen] = useState(false);
+  const [scannerInitialManual, setScannerInitialManual] = useState(false);
+  const [globalMyQrOpen, setGlobalMyQrOpen] = useState(false);
+  const [myQrInitialSlide, setMyQrInitialSlide] = useState(0);
+
+  useEffect(() => {
+    const onOpenScanner = (e) => {
+      setScannerInitialManual(Boolean(e?.detail?.openManual));
+      setGlobalScannerOpen(true);
+    };
+    const onOpenMyQr = (e) => {
+      setMyQrInitialSlide(Number(e?.detail?.initialSlide || 0));
+      setGlobalMyQrOpen(true);
+    };
+    window.addEventListener('open-qr-scanner', onOpenScanner);
+    window.addEventListener('open-my-qr', onOpenMyQr);
+    return () => {
+      window.removeEventListener('open-qr-scanner', onOpenScanner);
+      window.removeEventListener('open-my-qr', onOpenMyQr);
+    };
+  }, []);
 
   useEffect(() => {
     let isMounted = true;
@@ -169,13 +192,6 @@ const DashboardLayout = ({
       badgeColor: 'green'
     },
     {
-      to: '/app/verification',
-      label: 'Instant KYC',
-      icon: ShieldCheckIcon,
-      badge: 'VERIFY',
-      badgeColor: 'blue'
-    },
-    {
       to: '/app/land',
       label: 'Digital Land',
       icon: LayersIcon,
@@ -197,7 +213,9 @@ const DashboardLayout = ({
     {
       to: '/app/kyc',
       label: 'KYC Verification',
-      icon: ShieldCheckIcon
+      icon: ShieldCheckIcon,
+      badge: 'VERIFY',
+      badgeColor: 'blue'
     },
     {
       to: '/app/profile',
@@ -215,9 +233,8 @@ const DashboardLayout = ({
     { title: 'Virtual Account & UTR', path: '/app/virtual-account', desc: 'E-collection virtual bank account & UPI QR wallet credit' },
     { title: 'Traffic E-Challan & RC', path: '/app/challan', desc: 'Check vehicle RC details, traffic challans & pay fines' },
     { title: '24K Digital Gold', path: '/app/digigold', desc: 'Buy, calculate live rate & sell 24K Digital Gold to bank' },
-    { title: 'KYC & Verification Suite', path: '/app/verification', desc: 'Verify PAN, Aadhaar OTP, Bank, UPI, GSTIN, Voter, DL, Passport, FASTag' },
     { title: 'Dispute & Refunds', path: '/app/disputes', desc: '24-hour grievance SLA, track disputes & refunds' },
-    { title: 'KYC Verification', path: '/app/kyc', desc: 'RBI compliant identity, PAN, Aadhaar & video KYC' },
+    { title: 'KYC Verification', path: '/app/kyc', desc: 'Unified PAN, Aadhaar OTP, Personal Details, Bank & Compliance KYC' },
     { title: 'Wallet & Ledger', path: '/app/wallet', desc: 'Add money, view escrow ledger balance' },
     { title: 'Bank Accounts', path: '/app/banks', desc: 'Link Indian bank accounts with IFSC' },
     { title: 'UPI Services', path: '/app/upi', desc: 'Manage @apnapay UPI IDs and VPAs' },
@@ -501,12 +518,8 @@ const DashboardLayout = ({
               type="button"
               className="hide-on-mobile"
               onClick={() => {
-                if (location.pathname !== '/app') {
-                  navigate('/app');
-                  setTimeout(() => window.dispatchEvent(new CustomEvent('open-qr-scanner')), 150);
-                } else {
-                  window.dispatchEvent(new CustomEvent('open-qr-scanner'));
-                }
+                setScannerInitialManual(false);
+                setGlobalScannerOpen(true);
               }}
               title="Scan any QR Code"
               aria-label="Scan any QR Code"
@@ -731,6 +744,22 @@ const DashboardLayout = ({
           </div>
         </div>
       )}
+
+      {/* Global Scan & Pay + My QR Modals (Available from every page) */}
+      <ScanPayModal
+        open={globalScannerOpen}
+        initialManual={scannerInitialManual}
+        onClose={() => setGlobalScannerOpen(false)}
+      />
+      <MyQrModal
+        open={globalMyQrOpen}
+        initialSlide={myQrInitialSlide}
+        onClose={() => setGlobalMyQrOpen(false)}
+        onOpenScanner={() => {
+          setScannerInitialManual(false);
+          setGlobalScannerOpen(true);
+        }}
+      />
     </div>
   );
 };

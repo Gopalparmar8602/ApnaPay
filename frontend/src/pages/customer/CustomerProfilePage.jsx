@@ -8,6 +8,8 @@ import upiService from '../../services/upiService';
 import walletService from '../../services/walletService';
 import mpinService from '../../services/mpinService';
 import MpinModal from '../../components/MpinModal';
+import api from '../../services/api';
+import { generateQrDataUrl, downloadQrCardPng } from '../../utils/qrCodec';
 import {
   UserIcon,
   MailIcon,
@@ -40,171 +42,58 @@ import {
 } from '../../components/Icons';
 
 /**
- * High-fidelity Vector QR Code Component representing Bharat UPI QR Code
- * Scalable, sharp vector rendering matching PhonePe official personal QR UI
+ * Real Scannable Bharat UPI / Razorpay Live QR Renderer
  */
-const PhonePePersonalQr = ({ upiId = '8602612434@apnapay', name = 'Gopal Parmar' }) => {
+const PhonePePersonalQr = ({ upiId = '8602612434@apnapay', name = 'ApnaPay User', qrValue = null }) => {
+  const [dataUrl, setDataUrl] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    const payload =
+      qrValue ||
+      `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(name || 'ApnaPay User')}&cu=INR&tn=${encodeURIComponent('ApnaPay Bharat UPI QR')}`;
+    generateQrDataUrl(payload, 340)
+      .then((url) => {
+        if (active) setDataUrl(url);
+      })
+      .catch(() => { });
+    return () => {
+      active = false;
+    };
+  }, [upiId, name, qrValue]);
+
   return (
     <div style={{ position: 'relative', width: '210px', height: '210px', margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-      <svg
-        viewBox="0 0 200 200"
-        width="100%"
-        height="100%"
-        style={{ borderRadius: '8px', display: 'block' }}
-        shapeRendering="crispEdges"
+      {dataUrl ? (
+        <img
+          src={dataUrl}
+          alt={`UPI QR for ${name || upiId}`}
+          width={210}
+          height={210}
+          style={{ borderRadius: '8px', display: 'block' }}
+        />
+      ) : (
+        <span style={{ fontSize: '12px', color: '#334155', fontWeight: '700' }}>Generating QR...</span>
+      )}
+      <div
+        style={{
+          position: 'absolute',
+          width: '30px',
+          height: '30px',
+          borderRadius: '50%',
+          background: 'linear-gradient(135deg, #087BFF 0%, #00D5FF 100%)',
+          border: '2.5px solid #FFFFFF',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          boxShadow: '0 2px 8px rgba(0, 0, 0, 0.35)',
+          color: '#FFFFFF',
+          fontSize: '13px',
+          fontWeight: '900'
+        }}
       >
-        <rect width="200" height="200" fill="#FFFFFF" />
-
-        {/* Top-Left Position Detection Finder Pattern */}
-        <rect x="12" y="12" width="48" height="48" fill="#000000" rx="3" />
-        <rect x="18" y="18" width="36" height="36" fill="#FFFFFF" rx="2" />
-        <rect x="24" y="24" width="24" height="24" fill="#000000" rx="2" />
-
-        {/* Top-Right Position Detection Finder Pattern */}
-        <rect x="140" y="12" width="48" height="48" fill="#000000" rx="3" />
-        <rect x="146" y="18" width="36" height="36" fill="#FFFFFF" rx="2" />
-        <rect x="152" y="24" width="24" height="24" fill="#000000" rx="2" />
-
-        {/* Bottom-Left Position Detection Finder Pattern */}
-        <rect x="12" y="140" width="48" height="48" fill="#000000" rx="3" />
-        <rect x="18" y="146" width="36" height="36" fill="#FFFFFF" rx="2" />
-        <rect x="24" y="152" width="24" height="24" fill="#000000" rx="2" />
-
-        {/* Alignment Pattern (Bottom-Right area) */}
-        <rect x="136" y="136" width="28" height="28" fill="#000000" rx="2" />
-        <rect x="142" y="142" width="16" height="16" fill="#FFFFFF" rx="1" />
-        <rect x="147" y="147" width="6" height="6" fill="#000000" rx="1" />
-
-        {/* Horizontal Timing Pattern */}
-        <g fill="#000000">
-          <rect x="66" y="32" width="6" height="6" />
-          <rect x="78" y="32" width="6" height="6" />
-          <rect x="90" y="32" width="6" height="6" />
-          <rect x="102" y="32" width="6" height="6" />
-          <rect x="114" y="32" width="6" height="6" />
-          <rect x="126" y="32" width="6" height="6" />
-        </g>
-
-        {/* Vertical Timing Pattern */}
-        <g fill="#000000">
-          <rect x="32" y="66" width="6" height="6" />
-          <rect x="32" y="78" width="6" height="6" />
-          <rect x="32" y="90" width="6" height="6" />
-          <rect x="32" y="102" width="6" height="6" />
-          <rect x="32" y="114" width="6" height="6" />
-          <rect x="32" y="126" width="6" height="6" />
-        </g>
-
-        {/* Realistic Data Matrix Module Matrix */}
-        <g fill="#000000">
-          <rect x="66" y="14" width="6" height="6" />
-          <rect x="74" y="14" width="6" height="6" />
-          <rect x="88" y="14" width="6" height="6" />
-          <rect x="104" y="14" width="6" height="6" />
-          <rect x="120" y="14" width="6" height="6" />
-          <rect x="74" y="22" width="6" height="6" />
-          <rect x="82" y="22" width="6" height="6" />
-          <rect x="96" y="22" width="6" height="6" />
-          <rect x="112" y="22" width="6" height="6" />
-          <rect x="126" y="22" width="6" height="6" />
-
-          <rect x="14" y="66" width="6" height="6" />
-          <rect x="22" y="66" width="6" height="6" />
-          <rect x="14" y="74" width="6" height="6" />
-          <rect x="22" y="82" width="6" height="6" />
-          <rect x="14" y="96" width="6" height="6" />
-          <rect x="22" y="104" width="6" height="6" />
-          <rect x="14" y="112" width="6" height="6" />
-          <rect x="22" y="120" width="6" height="6" />
-
-          <rect x="142" y="66" width="6" height="6" />
-          <rect x="150" y="66" width="6" height="6" />
-          <rect x="164" y="66" width="6" height="6" />
-          <rect x="178" y="66" width="6" height="6" />
-          <rect x="142" y="74" width="6" height="6" />
-          <rect x="158" y="74" width="6" height="6" />
-          <rect x="172" y="74" width="6" height="6" />
-          <rect x="150" y="82" width="6" height="6" />
-          <rect x="164" y="82" width="6" height="6" />
-          <rect x="178" y="82" width="6" height="6" />
-          <rect x="142" y="90" width="6" height="6" />
-          <rect x="172" y="90" width="6" height="6" />
-
-          <rect x="44" y="44" width="6" height="6" />
-          <rect x="52" y="44" width="6" height="6" />
-          <rect x="68" y="44" width="6" height="6" />
-          <rect x="84" y="44" width="6" height="6" />
-          <rect x="108" y="44" width="6" height="6" />
-          <rect x="124" y="44" width="6" height="6" />
-          <rect x="44" y="52" width="6" height="6" />
-          <rect x="60" y="52" width="6" height="6" />
-          <rect x="76" y="52" width="6" height="6" />
-          <rect x="92" y="52" width="6" height="6" />
-          <rect x="116" y="52" width="6" height="6" />
-
-          <rect x="44" y="68" width="6" height="6" />
-          <rect x="52" y="76" width="6" height="6" />
-          <rect x="68" y="68" width="6" height="6" />
-          <rect x="76" y="76" width="6" height="6" />
-          <rect x="116" y="68" width="6" height="6" />
-          <rect x="124" y="76" width="6" height="6" />
-
-          <rect x="44" y="116" width="6" height="6" />
-          <rect x="60" y="124" width="6" height="6" />
-          <rect x="68" y="116" width="6" height="6" />
-          <rect x="116" y="116" width="6" height="6" />
-          <rect x="124" y="124" width="6" height="6" />
-
-          <rect x="66" y="142" width="6" height="6" />
-          <rect x="82" y="142" width="6" height="6" />
-          <rect x="98" y="142" width="6" height="6" />
-          <rect x="114" y="142" width="6" height="6" />
-          <rect x="74" y="150" width="6" height="6" />
-          <rect x="90" y="150" width="6" height="6" />
-          <rect x="106" y="150" width="6" height="6" />
-          <rect x="122" y="150" width="6" height="6" />
-          <rect x="66" y="158" width="6" height="6" />
-          <rect x="82" y="158" width="6" height="6" />
-          <rect x="114" y="158" width="6" height="6" />
-          <rect x="74" y="166" width="6" height="6" />
-          <rect x="98" y="166" width="6" height="6" />
-          <rect x="122" y="166" width="6" height="6" />
-          <rect x="66" y="174" width="6" height="6" />
-          <rect x="90" y="174" width="6" height="6" />
-          <rect x="106" y="174" width="6" height="6" />
-
-          <rect x="170" y="142" width="6" height="6" />
-          <rect x="178" y="150" width="6" height="6" />
-          <rect x="170" y="158" width="6" height="6" />
-          <rect x="178" y="166" width="6" height="6" />
-          <rect x="170" y="174" width="6" height="6" />
-        </g>
-
-        {/* Center Circular Brand Badge (ApnaPay Emblem) */}
-        <circle cx="100" cy="100" r="23" fill="#FFFFFF" />
-        <circle cx="100" cy="100" r="20" fill="#087BFF" />
-        <circle cx="100" cy="100" r="19" fill="#0B1B32" />
-        <circle cx="100" cy="100" r="16" fill="url(#apnaPayGrad)" />
-
-        <defs>
-          <linearGradient id="apnaPayGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor="#087BFF" />
-            <stop offset="100%" stopColor="#00D5FF" />
-          </linearGradient>
-        </defs>
-
-        <text
-          x="100"
-          y="106"
-          fill="#FFFFFF"
-          fontSize="17"
-          fontWeight="900"
-          fontFamily="system-ui, -apple-system, sans-serif"
-          textAnchor="middle"
-        >
-          पे
-        </text>
-      </svg>
+        पे
+      </div>
     </div>
   );
 };
@@ -222,8 +111,11 @@ const CustomerProfilePage = () => {
   const [copiedUpi, setCopiedUpi] = useState(false);
   const [toastMessage, setToastMessage] = useState('');
   const [receivingMoneyAllowed, setReceivingMoneyAllowed] = useState(true);
-  const [activeQrSlide, setActiveQrSlide] = useState(0); // 0 = Bank UPI QR, 1 = Wallet QR (Demo)
+  const [activeQrSlide, setActiveQrSlide] = useState(0); // 0 = Bank UPI QR, 1 = Wallet QR
   const [qrTouchStartX, setQrTouchStartX] = useState(null);
+  const [rzpQrAmount, setRzpQrAmount] = useState('');
+  const [rzpQrData, setRzpQrData] = useState(null);
+  const [generatingRzpQr, setGeneratingRzpQr] = useState(false);
 
   // Feature Toggles (PhonePe Style Settings)
   const [fingerprintEnabled, setFingerprintEnabled] = useState(true);
@@ -340,14 +232,31 @@ const CustomerProfilePage = () => {
     }
   };
 
-  // Download QR Code Handler
-  const handleDownloadQr = () => {
-    showToast(`Personal Bharat QR (${userPhone}@apnapay) saved to device!`);
+  // Download QR Code Handler (Generates real PNG QR card)
+  const handleDownloadQr = async () => {
+    try {
+      const targetUpi = activeQrSlide === 0 ? primaryUpi : `${userPhone}.wallet@apnapay`;
+      const ownerName = user?.full_name || 'ApnaPay User';
+      const payload = rzpQrData?.shortUrl || `upi://pay?pa=${encodeURIComponent(targetUpi)}&pn=${encodeURIComponent(ownerName)}&cu=INR`;
+      const dataUrl = rzpQrData?.qrDataUrl || await generateQrDataUrl(payload, 340);
+      await downloadQrCardPng({
+        qrDataUrl: dataUrl,
+        ownerName,
+        upiId: targetUpi,
+        badgeText: rzpQrData?.shortUrl ? `Razorpay Live QR (${rzpQrData.shortUrl})` : `${primaryBankName} •••• ${primaryBankLast4}`,
+        filename: `ApnaPay-${activeQrSlide === 0 ? 'Personal' : 'Wallet'}-QR.png`
+      });
+      showToast(`Scannable QR (${targetUpi}) downloaded!`);
+    } catch (_) {
+      showToast('Unable to download QR image.');
+    }
   };
 
   // Share QR Code Handler
   const handleShareQr = async () => {
-    const shareText = `Pay to ${user?.full_name || 'ApnaPay User'} on ApnaPay UPI: ${primaryUpi}`;
+    const targetUpi = activeQrSlide === 0 ? primaryUpi : `${userPhone}.wallet@apnapay`;
+    const shareTarget = rzpQrData?.shortUrl || `upi://pay?pa=${encodeURIComponent(targetUpi)}&pn=${encodeURIComponent(user?.full_name || 'ApnaPay User')}&cu=INR`;
+    const shareText = `Pay to ${user?.full_name || 'ApnaPay User'} on ApnaPay\nUPI ID: ${targetUpi}\n${shareTarget}`;
     if (navigator.share) {
       try {
         await navigator.share({
@@ -359,8 +268,30 @@ const CustomerProfilePage = () => {
         // cancelled or unsupported
       }
     } else {
-      handleCopyUpi(primaryUpi);
+      handleCopyUpi(targetUpi);
       showToast('Payment link copied to share!');
+    }
+  };
+
+  const handleGenerateRazorpayProfileQr = async () => {
+    if (generatingRzpQr) return;
+    setGeneratingRzpQr(true);
+    try {
+      const targetUpi = activeQrSlide === 0 ? primaryUpi : `${userPhone}.wallet@apnapay`;
+      const amt = parseFloat(rzpQrAmount);
+      const res = await api.post('/qr/razorpay-qr', {
+        amount: Number.isFinite(amt) && amt >= 1 ? amt : 1,
+        upiId: targetUpi,
+        description: `Pay ${user?.full_name || 'ApnaPay User'} via ApnaPay`
+      });
+      if (res.data?.success && res.data?.data) {
+        setRzpQrData(res.data.data);
+        showToast('Razorpay Live QR generated! Ready to scan on phone.');
+      }
+    } catch (err) {
+      showToast(err.response?.data?.message || 'Unable to generate Razorpay Live QR.');
+    } finally {
+      setGeneratingRzpQr(false);
     }
   };
 
@@ -586,203 +517,203 @@ const CustomerProfilePage = () => {
         >
           {/* Sliding Track Viewport (clips adjacent slide cleanly inside card padding) */}
           <div style={{ overflow: 'hidden', width: '100%' }}>
-          <div
-            style={{
-              display: 'flex',
-              transform: `translateX(-${activeQrSlide * 100}%)`,
-              transition: 'transform 0.32s cubic-bezier(0.22, 1, 0.36, 1)'
-            }}
-          >
-            {/* SLIDE 1: PERSONAL BHARAT UPI QR (BANK) */}
-            <div style={{ minWidth: '100%', boxSizing: 'border-box' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '14px' }}>
-                <div style={{ fontSize: '11px', fontWeight: '800', color: '#00D5FF', letterSpacing: '0.8px', textTransform: 'uppercase' }}>
-                  Personal Bharat UPI QR
+            <div
+              style={{
+                display: 'flex',
+                transform: `translateX(-${activeQrSlide * 100}%)`,
+                transition: 'transform 0.32s cubic-bezier(0.22, 1, 0.36, 1)'
+              }}
+            >
+              {/* SLIDE 1: PERSONAL BHARAT UPI QR (BANK) */}
+              <div style={{ minWidth: '100%', boxSizing: 'border-box' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '14px' }}>
+                  <div style={{ fontSize: '11px', fontWeight: '800', color: '#00D5FF', letterSpacing: '0.8px', textTransform: 'uppercase' }}>
+                    Personal Bharat UPI QR
+                  </div>
+                  <div style={{ fontSize: '11px', color: '#00E599', fontWeight: '700', whiteSpace: 'nowrap' }}>
+                    ● Instant Settlement
+                  </div>
                 </div>
-                <div style={{ fontSize: '11px', color: '#00E599', fontWeight: '700', whiteSpace: 'nowrap' }}>
-                  ● Instant Settlement
-                </div>
-              </div>
 
-              <div
-                style={{
-                  background: '#FFFFFF',
-                  borderRadius: '16px',
-                  padding: '16px',
-                  maxWidth: '240px',
-                  margin: '0 auto 16px',
-                  boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)'
-                }}
-              >
-                <PhonePePersonalQr upiId={primaryUpi} name={user?.full_name} />
-              </div>
-
-              <div
-                onClick={() => navigate('/app/banks')}
-                style={{
-                  background: '#0B1B32',
-                  border: '1px solid #1E3A5F',
-                  borderRadius: '24px',
-                  padding: '8px 16px',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '10px',
-                  cursor: 'pointer',
-                  marginBottom: '16px',
-                  transition: 'all 0.15s ease'
-                }}
-                onMouseEnter={(e) => (e.currentTarget.style.borderColor = '#00A8FF')}
-                onMouseLeave={(e) => (e.currentTarget.style.borderColor = '#1E3A5F')}
-              >
                 <div
                   style={{
-                    width: '24px',
-                    height: '24px',
-                    borderRadius: '50%',
-                    background: '#087BFF',
+                    background: '#FFFFFF',
+                    borderRadius: '16px',
+                    padding: '16px',
+                    maxWidth: '240px',
+                    margin: '0 auto 16px',
+                    boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)'
+                  }}
+                >
+                  <PhonePePersonalQr upiId={primaryUpi} name={user?.full_name} qrValue={rzpQrData?.shortUrl || null} />
+                </div>
+
+                <div
+                  onClick={() => navigate('/app/banks')}
+                  style={{
+                    background: '#0B1B32',
+                    border: '1px solid #1E3A5F',
+                    borderRadius: '24px',
+                    padding: '8px 16px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '10px',
+                    cursor: 'pointer',
+                    marginBottom: '16px',
+                    transition: 'all 0.15s ease'
+                  }}
+                  onMouseEnter={(e) => (e.currentTarget.style.borderColor = '#00A8FF')}
+                  onMouseLeave={(e) => (e.currentTarget.style.borderColor = '#1E3A5F')}
+                >
+                  <div
+                    style={{
+                      width: '24px',
+                      height: '24px',
+                      borderRadius: '50%',
+                      background: '#087BFF',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      color: '#FFFFFF'
+                    }}
+                  >
+                    <LandmarkIcon size={12} />
+                  </div>
+
+                  <span style={{ fontSize: '13px', fontWeight: '700', color: '#FFFFFF' }}>
+                    {primaryBankName} •••• {primaryBankLast4}
+                  </span>
+
+                  <ChevronRightIcon size={14} style={{ color: '#A9BDD7' }} />
+                </div>
+
+                <div
+                  style={{
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    color: '#FFFFFF'
+                    gap: '8px',
+                    marginBottom: '18px'
                   }}
                 >
-                  <LandmarkIcon size={12} />
-                </div>
-
-                <span style={{ fontSize: '13px', fontWeight: '700', color: '#FFFFFF' }}>
-                  {primaryBankName} •••• {primaryBankLast4}
-                </span>
-
-                <ChevronRightIcon size={14} style={{ color: '#A9BDD7' }} />
-              </div>
-
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '8px',
-                  marginBottom: '18px'
-                }}
-              >
-                <span style={{ fontSize: '12px', color: '#A9BDD7' }}>UPI ID:</span>
-                <span style={{ fontSize: '13.5px', fontWeight: '800', color: '#00D5FF', fontFamily: 'monospace' }}>
-                  {primaryUpi}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleCopyUpi(primaryUpi)}
-                  style={{
-                    background: 'transparent',
-                    border: 'none',
-                    color: copiedUpi ? '#00E599' : '#00A8FF',
-                    cursor: 'pointer',
-                    padding: '3px',
-                    display: 'flex',
-                    alignItems: 'center'
-                  }}
-                  title="Copy UPI ID"
-                >
-                  {copiedUpi ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
-                </button>
-              </div>
-            </div>
-
-            {/* SLIDE 2: APNAPAY WALLET QR */}
-            <div style={{ minWidth: '100%', boxSizing: 'border-box' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '14px' }}>
-                <div style={{ fontSize: '11px', fontWeight: '800', color: '#00E599', letterSpacing: '0.8px', textTransform: 'uppercase' }}>
-                  ApnaPay Wallet QR
-                </div>
-                <div style={{ fontSize: '11px', color: '#00D5FF', fontWeight: '700', whiteSpace: 'nowrap' }}>
-                  ● Balance: {walletBalance}
+                  <span style={{ fontSize: '12px', color: '#A9BDD7' }}>UPI ID:</span>
+                  <span style={{ fontSize: '13.5px', fontWeight: '800', color: '#00D5FF', fontFamily: 'monospace' }}>
+                    {primaryUpi}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyUpi(primaryUpi)}
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      color: copiedUpi ? '#00E599' : '#00A8FF',
+                      cursor: 'pointer',
+                      padding: '3px',
+                      display: 'flex',
+                      alignItems: 'center'
+                    }}
+                    title="Copy UPI ID"
+                  >
+                    {copiedUpi ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
+                  </button>
                 </div>
               </div>
 
-              <div
-                style={{
-                  background: '#FFFFFF',
-                  borderRadius: '16px',
-                  padding: '16px',
-                  maxWidth: '240px',
-                  margin: '0 auto 16px',
-                  boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)'
-                }}
-              >
-                <PhonePePersonalQr upiId={`${userPhone}.wallet@apnapay`} name={user?.full_name} />
-              </div>
+              {/* SLIDE 2: APNAPAY WALLET QR */}
+              <div style={{ minWidth: '100%', boxSizing: 'border-box' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', marginBottom: '14px' }}>
+                  <div style={{ fontSize: '11px', fontWeight: '800', color: '#00E599', letterSpacing: '0.8px', textTransform: 'uppercase' }}>
+                    ApnaPay Wallet QR
+                  </div>
+                  <div style={{ fontSize: '11px', color: '#00D5FF', fontWeight: '700', whiteSpace: 'nowrap' }}>
+                    ● Balance: {walletBalance}
+                  </div>
+                </div>
 
-              <div
-                onClick={() => navigate('/app/wallet')}
-                style={{
-                  background: '#0B1B32',
-                  border: '1px solid rgba(0, 229, 153, 0.35)',
-                  borderRadius: '24px',
-                  padding: '8px 16px',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '10px',
-                  cursor: 'pointer',
-                  marginBottom: '16px',
-                  transition: 'all 0.15s ease'
-                }}
-                onMouseEnter={(e) => (e.currentTarget.style.borderColor = '#00E599')}
-                onMouseLeave={(e) => (e.currentTarget.style.borderColor = 'rgba(0, 229, 153, 0.35)')}
-              >
                 <div
                   style={{
-                    width: '24px',
-                    height: '24px',
-                    borderRadius: '50%',
-                    background: '#059669',
+                    background: '#FFFFFF',
+                    borderRadius: '16px',
+                    padding: '16px',
+                    maxWidth: '240px',
+                    margin: '0 auto 16px',
+                    boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)'
+                  }}
+                >
+                  <PhonePePersonalQr upiId={`${userPhone}.wallet@apnapay`} name={user?.full_name} qrValue={rzpQrData?.shortUrl || null} />
+                </div>
+
+                <div
+                  onClick={() => navigate('/app/wallet')}
+                  style={{
+                    background: '#0B1B32',
+                    border: '1px solid rgba(0, 229, 153, 0.35)',
+                    borderRadius: '24px',
+                    padding: '8px 16px',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '10px',
+                    cursor: 'pointer',
+                    marginBottom: '16px',
+                    transition: 'all 0.15s ease'
+                  }}
+                  onMouseEnter={(e) => (e.currentTarget.style.borderColor = '#00E599')}
+                  onMouseLeave={(e) => (e.currentTarget.style.borderColor = 'rgba(0, 229, 153, 0.35)')}
+                >
+                  <div
+                    style={{
+                      width: '24px',
+                      height: '24px',
+                      borderRadius: '50%',
+                      background: '#059669',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      color: '#FFFFFF'
+                    }}
+                  >
+                    <WalletIcon size={12} />
+                  </div>
+
+                  <span style={{ fontSize: '13px', fontWeight: '700', color: '#FFFFFF' }}>
+                    ApnaPay Wallet
+                  </span>
+
+                  <ChevronRightIcon size={14} style={{ color: '#00E599' }} />
+                </div>
+
+                <div
+                  style={{
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    color: '#FFFFFF'
+                    gap: '8px',
+                    marginBottom: '18px'
                   }}
                 >
-                  <WalletIcon size={12} />
+                  <span style={{ fontSize: '12px', color: '#A9BDD7' }}>Wallet ID:</span>
+                  <span style={{ fontSize: '13.5px', fontWeight: '800', color: '#00E599', fontFamily: 'monospace' }}>
+                    {userPhone}.wallet@apnapay
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyUpi(`${userPhone}.wallet@apnapay`)}
+                    style={{
+                      background: 'transparent',
+                      border: 'none',
+                      color: copiedUpi ? '#00E599' : '#00A8FF',
+                      cursor: 'pointer',
+                      padding: '3px',
+                      display: 'flex',
+                      alignItems: 'center'
+                    }}
+                    title="Copy Wallet ID"
+                  >
+                    {copiedUpi ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
+                  </button>
                 </div>
-
-                <span style={{ fontSize: '13px', fontWeight: '700', color: '#FFFFFF' }}>
-                  ApnaPay Wallet
-                </span>
-
-                <ChevronRightIcon size={14} style={{ color: '#00E599' }} />
-              </div>
-
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '8px',
-                  marginBottom: '18px'
-                }}
-              >
-                <span style={{ fontSize: '12px', color: '#A9BDD7' }}>Wallet ID:</span>
-                <span style={{ fontSize: '13.5px', fontWeight: '800', color: '#00E599', fontFamily: 'monospace' }}>
-                  {userPhone}.wallet@apnapay
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleCopyUpi(`${userPhone}.wallet@apnapay`)}
-                  style={{
-                    background: 'transparent',
-                    border: 'none',
-                    color: copiedUpi ? '#00E599' : '#00A8FF',
-                    cursor: 'pointer',
-                    padding: '3px',
-                    display: 'flex',
-                    alignItems: 'center'
-                  }}
-                  title="Copy Wallet ID"
-                >
-                  {copiedUpi ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
-                </button>
               </div>
             </div>
-          </div>
           </div>
 
           {/* Slide Switcher Row */}
@@ -820,6 +751,59 @@ const CustomerProfilePage = () => {
               Wallet QR
             </button>
           </div>
+
+          {/* Razorpay Live Receive QR Generator (For direct phone UPI scan via RZP) */}
+          <div style={{ display: 'flex', gap: '8px', marginBottom: '12px', alignItems: 'center' }}>
+            <input
+              type="number"
+              min="1"
+              max="100000"
+              placeholder="Amount ₹ (optional, min ₹1)"
+              value={rzpQrAmount}
+              onChange={(e) => {
+                setRzpQrAmount(e.target.value);
+                setRzpQrData(null);
+              }}
+              style={{
+                flex: 1,
+                height: '38px',
+                background: '#0B1B32',
+                border: '1px solid #17385D',
+                borderRadius: '10px',
+                padding: '0 12px',
+                color: '#FFFFFF',
+                fontSize: '12.5px',
+                outline: 'none'
+              }}
+            />
+            <button
+              type="button"
+              disabled={generatingRzpQr}
+              onClick={handleGenerateRazorpayProfileQr}
+              style={{
+                height: '38px',
+                padding: '0 14px',
+                borderRadius: '10px',
+                border: 'none',
+                background: 'linear-gradient(135deg, #087BFF 0%, #00A8FF 100%)',
+                color: '#FFFFFF',
+                fontSize: '12px',
+                fontWeight: '800',
+                cursor: generatingRzpQr ? 'not-allowed' : 'pointer',
+                whiteSpace: 'nowrap'
+              }}
+            >
+              {generatingRzpQr ? 'Generating...' : 'Generate RZP QR'}
+            </button>
+          </div>
+          {rzpQrData?.shortUrl && (
+            <div style={{ fontSize: '11.5px', color: '#00E599', fontWeight: '700', marginBottom: '10px' }}>
+              Razorpay Live QR Active:{' '}
+              <a href={rzpQrData.shortUrl} target="_blank" rel="noreferrer" style={{ color: '#00D5FF', textDecoration: 'underline' }}>
+                {rzpQrData.shortUrl}
+              </a>
+            </div>
+          )}
 
           {/* Download & Share Action Buttons */}
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
@@ -1791,7 +1775,7 @@ const CustomerProfilePage = () => {
         onSuccess={(_, updatedStatus) => {
           setMpinModalOpen(false);
           if (updatedStatus) setMpinStatus(updatedStatus);
-          else mpinService.getStatus().then((r) => r?.data && setMpinStatus(r.data)).catch(() => {});
+          else mpinService.getStatus().then((r) => r?.data && setMpinStatus(r.data)).catch(() => { });
           showToast('Payment MPIN updated successfully.');
         }}
       />

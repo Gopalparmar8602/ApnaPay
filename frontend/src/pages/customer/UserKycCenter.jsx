@@ -1,1968 +1,1314 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  ShieldCheck,
   CreditCard,
   Smartphone,
-  ShieldCheck,
+  User,
+  Landmark,
+  FileText,
+  History,
   CheckCircle2,
   AlertCircle,
-  Sparkles,
-  ArrowRight,
-  ArrowLeft,
+  Clock,
+  XCircle,
   RefreshCw,
-  Key,
-  Calendar,
-  User,
-  Check,
-  RotateCcw,
-  Wallet,
+  ArrowRight,
   Lock,
-  ChevronRight,
-  Zap,
-  QrCode,
-  Settings,
-  History,
-  TrendingUp,
-  Plus,
-  Send,
-  Download,
-  Info
+  Upload,
+  Trash2,
+  Wallet
 } from 'lucide-react';
 import api from '../../services/api';
+import {
+  pageStackStyle,
+  heroBannerStyle,
+  cardStyle,
+  subCardStyle,
+  labelStyle,
+  inputStyle,
+  selectStyle,
+  primaryBtnStyle,
+  emeraldBtnStyle,
+  secondaryBtnStyle,
+  tabBtnStyle,
+  walletPillStyle,
+  errorBannerStyle,
+  successBannerStyle
+} from '../../utils/apnaTheme';
+
+const TABS = [
+  { id: 'dashboard', label: 'KYC Dashboard', icon: ShieldCheck },
+  { id: 'pan', label: 'PAN Verification', icon: CreditCard },
+  { id: 'aadhaar', label: 'Aadhaar Verification', icon: Smartphone },
+  { id: 'personal', label: 'Personal Details', icon: User },
+  { id: 'bank', label: 'Bank Account', icon: Landmark },
+  { id: 'application', label: 'Application Status', icon: FileText },
+  { id: 'history', label: 'Verification History', icon: History }
+];
+
+function getStatusBadgeMeta(rawStatus) {
+  const s = String(rawStatus || 'not_started').toLowerCase();
+  if (s === 'verified' || s === 'approved') {
+    return {
+      label: 'Verified',
+      bg: 'rgba(0, 229, 153, 0.14)',
+      color: '#00E599',
+      border: 'rgba(0, 229, 153, 0.40)',
+      Icon: CheckCircle2
+    };
+  }
+  if (s === 'rejected') {
+    return {
+      label: 'Rejected',
+      bg: 'rgba(255, 77, 77, 0.14)',
+      color: '#FCA5A5',
+      border: 'rgba(255, 77, 77, 0.40)',
+      Icon: XCircle
+    };
+  }
+  if (s === 'failed') {
+    return {
+      label: 'Failed',
+      bg: 'rgba(255, 77, 77, 0.14)',
+      color: '#FCA5A5',
+      border: 'rgba(255, 77, 77, 0.40)',
+      Icon: AlertCircle
+    };
+  }
+  if (s === 'pending' || s === 'under_review') {
+    return {
+      label: s === 'under_review' ? 'Under Review' : 'Pending',
+      bg: 'rgba(245, 158, 11, 0.14)',
+      color: '#FBBF24',
+      border: 'rgba(245, 158, 11, 0.40)',
+      Icon: Clock
+    };
+  }
+  if (s === 'in_progress') {
+    return {
+      label: 'In Progress',
+      bg: 'rgba(0, 168, 255, 0.14)',
+      color: '#38BDF8',
+      border: 'rgba(0, 168, 255, 0.40)',
+      Icon: Clock
+    };
+  }
+  return {
+    label: 'Not Started',
+    bg: 'rgba(148, 163, 184, 0.12)',
+    color: '#94A3B8',
+    border: 'rgba(148, 163, 184, 0.30)',
+    Icon: AlertCircle
+  };
+}
+
+function StatusPill({ status }) {
+  const meta = getStatusBadgeMeta(status);
+  const Icon = meta.Icon;
+  return (
+    <span
+      style={{
+        display: 'inline-flex',
+        alignItems: 'center',
+        gap: '5px',
+        padding: '4px 10px',
+        borderRadius: '999px',
+        fontSize: '11px',
+        fontWeight: '800',
+        textTransform: 'uppercase',
+        letterSpacing: '0.3px',
+        background: meta.bg,
+        color: meta.color,
+        border: `1px solid ${meta.border}`
+      }}
+    >
+      <Icon size={12} />
+      {meta.label}
+    </span>
+  );
+}
 
 export default function UserKycCenter() {
   const navigate = useNavigate();
 
-  // Loading & Global State
+  const [activeTab, setActiveTab] = useState('dashboard');
   const [loading, setLoading] = useState(true);
-  const [kycData, setKycData] = useState(null);
-  const [walletData, setWalletData] = useState({ available_balance: 0.0 });
-  const [feedback, setFeedback] = useState(null); // { type: 'success' | 'error', text }
+  const [busy, setBusy] = useState(false);
+  const [kycState, setKycState] = useState(null);
+  const [historyList, setHistoryList] = useState([]);
+  const [feedback, setFeedback] = useState(null); // { type: 'success'|'error'|'warning', text }
 
-  // Current Step: 1 | 2 | 3 | 4 | 5
-  // Step 1: PAN Card Details & OTP
-  // Step 2: Aadhaar Card Details & OTP
-  // Step 3: PhonePe Wallet KYC Details (Parent, Occupation, Nominee, Declarations)
-  // Step 4: Wallet Limits Upgrade (₹1 Lakh vs ₹2 Lakh)
-  // Step 5: Activated ApnaPay Wallet Dashboard
-  const [currentStep, setCurrentStep] = useState(1);
-
-  // Sub-step for Step 1 (false = PAN form, true = PAN OTP)
-  const [isPanOtpActive, setIsPanOtpActive] = useState(false);
-  // Sub-step for Step 2 (false = Aadhaar form, true = Aadhaar OTP)
-  const [isAadhaarOtpActive, setIsAadhaarOtpActive] = useState(false);
-
-  // ==========================================
-  // STEP 1: PAN State
-  // ==========================================
+  // Step 1: PAN Verification
   const [panNumber, setPanNumber] = useState('');
-  const [fullName, setFullName] = useState('');
-  const [dateOfBirth, setDateOfBirth] = useState('');
-  const [panErrors, setPanErrors] = useState({});
-  const [isSubmittingPan, setIsSubmittingPan] = useState(false);
+  const [panFullName, setPanFullName] = useState('');
+  const [panDob, setPanDob] = useState('');
+  const [panConsent, setPanConsent] = useState(true);
 
-  // PAN OTP State
-  const [panOtp, setPanOtp] = useState('');
-  const [panOtpError, setPanOtpError] = useState(null);
-  const [isVerifyingPanOtp, setIsVerifyingPanOtp] = useState(false);
-  const [panCooldown, setPanCooldown] = useState(0);
-  const [panExpiry, setPanExpiry] = useState(0);
-
-  // ==========================================
-  // STEP 2: Aadhaar State
-  // ==========================================
-  const [idType, setIdType] = useState('aadhaar'); // 'aadhaar' | 'vid'
+  // Step 2: Aadhaar Verification
   const [aadhaarNumber, setAadhaarNumber] = useState('');
-  const [aadhaarConsent, setAadhaarConsent] = useState(true);
-  const [aadhaarError, setAadhaarError] = useState(null);
-  const [isSubmittingAadhaar, setIsSubmittingAadhaar] = useState(false);
-
-  // Aadhaar OTP State
+  const [aadhaarConsent, setAadhaarConsent] = useState(false);
   const [aadhaarOtp, setAadhaarOtp] = useState('');
-  const [aadhaarOtpError, setAadhaarOtpError] = useState(null);
-  const [isVerifyingAadhaarOtp, setIsVerifyingAadhaarOtp] = useState(false);
-  const [aadhaarCooldown, setAadhaarCooldown] = useState(0);
-  const [aadhaarExpiry, setAadhaarExpiry] = useState(0);
+  const [aadhaarClientId, setAadhaarClientId] = useState('');
+  const [aadhaarOtpSent, setAadhaarOtpSent] = useState(false);
+  const [resendCooldown, setResendCooldown] = useState(0);
 
-  // ==========================================
-  // STEP 3: Profile & Nominee Details State
-  // ==========================================
-  const [parentRelation, setParentRelation] = useState('Father');
-  const [parentName, setParentName] = useState('');
-  const [maritalStatus, setMaritalStatus] = useState('Single');
-  const [occupationType, setOccupationType] = useState('Salaried');
-  const [annualIncome, setAnnualIncome] = useState('1 to 5 Lakhs');
-  const [nomineeRelation, setNomineeRelation] = useState('');
-  const [nomineeName, setNomineeName] = useState('');
-  const [nomineeDob, setNomineeDob] = useState('');
-  const [hasDisability, setHasDisability] = useState('No');
-  const [isTaxResidentIndia, setIsTaxResidentIndia] = useState(true);
-  const [isPep, setIsPep] = useState(false);
-  const [otpEkycDeclaration, setOtpEkycDeclaration] = useState(true);
-  const [detailsErrors, setDetailsErrors] = useState({});
-  const [isSubmittingDetails, setIsSubmittingDetails] = useState(false);
+  // Step 3: Personal Details & Documents
+  const [personalForm, setPersonalForm] = useState({
+    full_name: '',
+    date_of_birth: '',
+    gender: 'Male',
+    father_name: '',
+    address: '',
+    city: '',
+    state: '',
+    postal_code: ''
+  });
+  const [docType, setDocType] = useState('PAN Card Copy');
+  const [docRefInput, setDocRefInput] = useState('');
 
-  // ==========================================
-  // STEP 4: Limit Upgrade State
-  // ==========================================
-  const [isUpgradingLimit, setIsUpgradingLimit] = useState(false);
+  // Step 4: Bank Account Verification
+  const [bankForm, setBankForm] = useState({
+    accountHolderName: '',
+    bankName: '',
+    accountNumber: '',
+    ifscCode: ''
+  });
 
-  // Contact Info Masking
-  const [maskedPhone, setMaskedPhone] = useState('******80069');
-  const [maskedEmail, setMaskedEmail] = useState('g****2@gmail.com');
+  // Step 5: Final Application Consent
+  const [finalConsent, setFinalConsent] = useState(false);
 
-  // Timers for OTP Expiry & Resend Cooldown
-  useEffect(() => {
-    let interval = null;
-    if (panCooldown > 0) {
-      interval = setInterval(() => setPanCooldown((c) => Math.max(0, c - 1)), 1000);
-    }
-    return () => clearInterval(interval);
-  }, [panCooldown]);
-
-  useEffect(() => {
-    let interval = null;
-    if (panExpiry > 0) {
-      interval = setInterval(() => setPanExpiry((e) => Math.max(0, e - 1)), 1000);
-    }
-    return () => clearInterval(interval);
-  }, [panExpiry]);
-
-  useEffect(() => {
-    let interval = null;
-    if (aadhaarCooldown > 0) {
-      interval = setInterval(() => setAadhaarCooldown((c) => Math.max(0, c - 1)), 1000);
-    }
-    return () => clearInterval(interval);
-  }, [aadhaarCooldown]);
-
-  useEffect(() => {
-    let interval = null;
-    if (aadhaarExpiry > 0) {
-      interval = setInterval(() => setAadhaarExpiry((e) => Math.max(0, e - 1)), 1000);
-    }
-    return () => clearInterval(interval);
-  }, [aadhaarExpiry]);
-
-  const formatTimer = (sec) => {
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-  };
-
-  // 1. Initial Load: Fetch KYC Status from Backend
-  const fetchKycStatus = async () => {
+  const loadKycOverview = useCallback(async () => {
     setLoading(true);
-    setFeedback(null);
     try {
-      const res = await api.get('/kyc/status');
-      if (res.data?.success) {
-        const d = res.data.data;
-        setKycData(d);
+      const [statusRes, histRes] = await Promise.all([
+        api.get('/kyc/status'),
+        api.get('/kyc/history').catch(() => ({ data: { data: { history: [] } } }))
+      ]);
 
-        if (d.wallet) {
-          setWalletData(d.wallet);
-        }
+      const payload = statusRes.data?.data || {};
+      setKycState(payload);
 
-        if (d.user?.masked_phone || d.mobile_verification?.masked_phone) {
-          setMaskedPhone(d.user?.masked_phone || d.mobile_verification?.masked_phone);
-        }
-        if (d.user?.email) {
-          const parts = d.user.email.split('@');
-          if (parts.length === 2) {
-            const [u, dom] = parts;
-            setMaskedEmail(`${u[0]}****${u.slice(-1)}@${dom}`);
-          }
-        }
-
-        if (d.personal_details?.full_name || d.user?.full_name) {
-          setFullName((prev) => prev || d.personal_details?.full_name || d.user?.full_name || '');
-        }
-        if (d.personal_details?.date_of_birth) {
-          setDateOfBirth((prev) => prev || d.personal_details.date_of_birth);
-        }
-
-        // Hydrate Step 3 details if present
-        if (d.kyc?.parent_relation) setParentRelation(d.kyc.parent_relation);
-        if (d.kyc?.parent_name) setParentName(d.kyc.parent_name);
-        if (d.kyc?.marital_status) setMaritalStatus(d.kyc.marital_status);
-        if (d.kyc?.occupation_type) setOccupationType(d.kyc.occupation_type);
-        if (d.kyc?.annual_income) setAnnualIncome(d.kyc.annual_income);
-        if (d.kyc?.nominee_relation) setNomineeRelation(d.kyc.nominee_relation);
-        if (d.kyc?.nominee_name) setNomineeName(d.kyc.nominee_name);
-        if (d.kyc?.nominee_dob) setNomineeDob(d.kyc.nominee_dob);
-        if (d.kyc?.has_disability) setHasDisability(d.kyc.has_disability);
-
-        // Resume at the exact correct step
-        const step = d.kyc?.current_step || 1;
-        setCurrentStep(step);
+      if (payload.user?.full_name) {
+        setPanFullName((prev) => prev || payload.pan?.verified_name || payload.user.full_name);
+        setBankForm((prev) => ({
+          ...prev,
+          accountHolderName: prev.accountHolderName || payload.bank?.account_holder_name || payload.user.full_name,
+          bankName: prev.bankName || payload.bank?.bank_name || '',
+          ifscCode: prev.ifscCode || payload.bank?.ifsc || ''
+        }));
       }
+
+      if (payload.pan?.dob) setPanDob((prev) => prev || payload.pan.dob);
+      if (payload.aadhaar?.client_id) setAadhaarClientId(payload.aadhaar.client_id);
+
+      if (payload.personal_details) {
+        setPersonalForm((prev) => ({
+          full_name: prev.full_name || payload.personal_details.full_name || payload.user?.full_name || '',
+          date_of_birth: prev.date_of_birth || payload.personal_details.date_of_birth || payload.pan?.dob || '',
+          gender: prev.gender || payload.personal_details.gender || 'Male',
+          father_name: prev.father_name || payload.personal_details.father_name || '',
+          address: prev.address || payload.personal_details.address || '',
+          city: prev.city || payload.personal_details.city || '',
+          state: prev.state || payload.personal_details.state || '',
+          postal_code: prev.postal_code || payload.personal_details.postal_code || ''
+        }));
+      }
+
+      const hist = histRes.data?.data?.history || payload.history || [];
+      setHistoryList(hist);
     } catch (err) {
-      console.error('Fetch KYC Status Error:', err);
+      setFeedback({
+        type: 'error',
+        text: err.response?.data?.message || 'Unable to load KYC status from server.'
+      });
     } finally {
       setLoading(false);
     }
-  };
-
-  useEffect(() => {
-    fetchKycStatus();
   }, []);
 
-  // Format Aadhaar display (XXXX XXXX XXXX)
-  const formatAadhaarInput = (val) => {
-    const digits = val.replace(/\D/g, '').slice(0, 16);
-    const parts = [];
-    const chunkSize = 4;
-    for (let i = 0; i < digits.length; i += chunkSize) {
-      parts.push(digits.substring(i, i + chunkSize));
-    }
-    return parts.join(' ');
+  useEffect(() => {
+    loadKycOverview();
+  }, [loadKycOverview]);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resendCooldown]);
+
+  const showBanner = (type, text) => {
+    setFeedback({ type, text });
   };
 
-  // Quick Demo Autofills
-  const handleFillDemoPan = () => {
-    setPanNumber('GSSPP4232F');
-    setFullName(kycData?.user?.full_name || 'GOPAL PARMAR');
-    setDateOfBirth('1998-05-15');
-    setPanErrors({});
-  };
-
-  const handleFillDemoAadhaar = () => {
-    setAadhaarNumber('8951 3847 1629');
-    setAadhaarError(null);
-  };
-
-  const handleFillDemoDetails = () => {
-    setParentRelation('Father');
-    setParentName('Shyam Parmar');
-    setMaritalStatus('Single');
-    setOccupationType('Salaried');
-    setAnnualIncome('1 to 5 Lakhs');
-    setNomineeRelation('Sibling');
-    setNomineeName('Shree Krishna Parmar');
-    setNomineeDob('1999-08-15');
-    setHasDisability('No');
-    setIsTaxResidentIndia(true);
-    setIsPep(false);
-    setOtpEkycDeclaration(true);
-    setDetailsErrors({});
-  };
-
-  // ============================================================
-  // STEP 1: SUBMIT PAN DETAILS
-  // ============================================================
-  const handleSubmitPan = async (e) => {
-    e?.preventDefault();
-    const errors = {};
-    const cleanPan = panNumber.trim().toUpperCase();
-    const panRegex = /^[A-Z]{5}[0-9]{4}[A-Z]{1}$/;
-
-    if (!cleanPan) {
-      errors.panNumber = 'PAN Card Number is required.';
-    } else if (!panRegex.test(cleanPan)) {
-      errors.panNumber = 'Invalid PAN format. Must be 10 characters (e.g. ABCDE1234F).';
-    }
-
-    if (!fullName.trim()) {
-      errors.fullName = 'Full Name as per PAN Card is required.';
-    } else if (fullName.trim().length < 3) {
-      errors.fullName = 'Please enter your complete legal name.';
-    }
-
-    if (!dateOfBirth) {
-      errors.dateOfBirth = 'Date of Birth is required.';
-    } else {
-      const dob = new Date(dateOfBirth);
-      const ageDiff = Date.now() - dob.getTime();
-      const age = new Date(ageDiff).getUTCFullYear() - 1970;
-      if (age < 18) {
-        errors.dateOfBirth = 'You must be at least 18 years old to complete KYC.';
-      }
-    }
-
-    if (Object.keys(errors).length > 0) {
-      setPanErrors(errors);
-      return;
-    }
-
-    setPanErrors({});
-    setIsSubmittingPan(true);
+  // 1. PAN Verification Submit
+  const handleVerifyPan = async (e) => {
+    e.preventDefault();
     setFeedback(null);
+    const cleanPan = panNumber.trim().toUpperCase();
+    if (!/^[A-Z]{5}[0-9]{4}[A-Z]{1}$/.test(cleanPan)) {
+      return showBanner('error', 'Enter a valid 10-character PAN (e.g. ABCDE1234F).');
+    }
+    if (panFullName.trim().length < 2) {
+      return showBanner('error', 'Full Name as per PAN is required.');
+    }
+    if (!panDob) {
+      return showBanner('error', 'Date of Birth is required.');
+    }
+    if (!panConsent) {
+      return showBanner('error', 'Please accept PAN verification consent.');
+    }
 
+    setBusy(true);
     try {
       const res = await api.post('/kyc/pan/verify', {
         panNumber: cleanPan,
-        fullName: fullName.trim(),
-        dateOfBirth
+        fullName: panFullName.trim(),
+        dateOfBirth: panDob,
+        consent: panConsent
       });
-
-      if (res.data?.success) {
-        if (res.data.data?.masked_phone) setMaskedPhone(res.data.data.masked_phone);
-        if (res.data.data?.masked_email) setMaskedEmail(res.data.data.masked_email);
-        setPanExpiry(res.data.data?.expires_in_seconds || 300);
-        setPanCooldown(res.data.data?.resend_cooldown_seconds || 30);
-        setFeedback({
-          type: 'success',
-          text: res.data.message || 'PAN verified. Verification OTP sent to registered mobile and email.'
-        });
-        setIsPanOtpActive(true); // Open OTP verification
+      const d = res.data?.data || {};
+      if (d.provider_unavailable) {
+        showBanner('warning', res.data?.message || 'PAN saved as Pending (Verification provider currently unavailable).');
+      } else {
+        showBanner('success', res.data?.message || 'PAN verified successfully.');
       }
+      await loadKycOverview();
     } catch (err) {
-      const msg = err.response?.data?.message || 'Failed to verify PAN details. Please try again.';
-      setPanErrors({ submit: msg });
+      showBanner('error', err.response?.data?.message || 'PAN verification failed.');
+      await loadKycOverview();
     } finally {
-      setIsSubmittingPan(false);
+      setBusy(false);
     }
   };
 
-  // ============================================================
-  // STEP 1 OTP: VERIFY PAN OTP
-  // ============================================================
-  const handleVerifyPanOtp = async (e) => {
-    e?.preventDefault();
-    if (!panOtp || panOtp.trim().length !== 6) {
-      setPanOtpError('Please enter the complete 6-digit OTP code.');
-      return;
-    }
-
-    setIsVerifyingPanOtp(true);
-    setPanOtpError(null);
+  // 2A. Initiate Aadhaar OTP
+  const handleGenerateAadhaarOtp = async (e) => {
+    e.preventDefault();
     setFeedback(null);
-
-    try {
-      const res = await api.post('/kyc/pan/verify-otp', {
-        otp: panOtp.trim()
-      });
-
-      if (res.data?.success) {
-        if (typeof navigator !== 'undefined' && navigator.vibrate) {
-          try {
-            navigator.vibrate([80, 40, 100]);
-          } catch (_) {}
-        }
-        setPanOtp('');
-        setIsPanOtpActive(false);
-        setFeedback({
-          type: 'success',
-          text: 'PAN Card verified successfully! Proceeding to Step 2 (Aadhaar Verification).'
-        });
-        await fetchKycStatus();
-        setCurrentStep(2); // Proceed to Step 2: Aadhaar
-      }
-    } catch (err) {
-      const msg = err.response?.data?.message || 'Invalid OTP. Please check your email or use sandbox code 123456.';
-      setPanOtpError(msg);
-    } finally {
-      setIsVerifyingPanOtp(false);
-    }
-  };
-
-  const handleResendPanOtp = async () => {
-    if (panCooldown > 0) return;
-    setPanOtpError(null);
-    try {
-      const res = await api.post('/kyc/pan/resend-otp');
-      if (res.data?.success) {
-        setPanCooldown(res.data.data?.resend_cooldown_seconds || 30);
-        setPanExpiry(res.data.data?.expires_in_seconds || 300);
-        if (res.data.data?.masked_email) setMaskedEmail(res.data.data.masked_email);
-        setFeedback({
-          type: 'success',
-          text: res.data.message || 'New verification OTP sent to your registered mobile and email.'
-        });
-      }
-    } catch (err) {
-      setPanOtpError(err.response?.data?.message || 'Failed to resend OTP.');
-    }
-  };
-
-  // ============================================================
-  // STEP 2: SUBMIT AADHAAR DETAILS
-  // ============================================================
-  const handleSubmitAadhaar = async (e) => {
-    e?.preventDefault();
-    const cleanDigits = aadhaarNumber.replace(/\D/g, '');
-
-    if (!cleanDigits) {
-      setAadhaarError('Aadhaar Number is required.');
-      return;
-    }
-    if (idType === 'aadhaar' && cleanDigits.length !== 12) {
-      setAadhaarError('Aadhaar must be exactly 12 numeric digits.');
-      return;
-    }
-    if (idType === 'vid' && cleanDigits.length !== 16) {
-      setAadhaarError('Aadhaar VID must be exactly 16 numeric digits.');
-      return;
+    const digits = aadhaarNumber.replace(/\D/g, '');
+    if (digits.length !== 12) {
+      return showBanner('error', 'Aadhaar number must be exactly 12 numeric digits.');
     }
     if (!aadhaarConsent) {
-      setAadhaarError('Please agree to the Aadhaar consent to proceed.');
-      return;
+      return showBanner('error', 'Explicit UIDAI Aadhaar consent must be checked before requesting OTP.');
     }
 
-    setAadhaarError(null);
-    setIsSubmittingAadhaar(true);
-    setFeedback(null);
-
+    setBusy(true);
     try {
       const res = await api.post('/kyc/aadhaar/verify', {
-        aadhaarNumber: cleanDigits
+        aadhaarNumber: digits,
+        consent: true
       });
-
-      if (res.data?.success) {
-        if (res.data.data?.masked_phone) setMaskedPhone(res.data.data.masked_phone);
-        if (res.data.data?.masked_email) setMaskedEmail(res.data.data.masked_email);
-        setAadhaarExpiry(res.data.data?.expires_in_seconds || 300);
-        setAadhaarCooldown(res.data.data?.resend_cooldown_seconds || 30);
-        setFeedback({
-          type: 'success',
-          text: res.data.message || 'UIDAI Aadhaar OTP sent to your registered mobile and email.'
-        });
-        setIsAadhaarOtpActive(true); // Open OTP verification
+      const d = res.data?.data || {};
+      if (d.client_id) setAadhaarClientId(d.client_id);
+      if (d.otp_dispatched) {
+        setAadhaarOtpSent(true);
+        setResendCooldown(d.resend_cooldown_seconds || 30);
+        showBanner('success', res.data?.message || 'UIDAI OTP sent to your Aadhaar-linked mobile.');
+      } else {
+        setAadhaarOtpSent(false);
+        showBanner('warning', res.data?.message || 'Aadhaar saved as Pending (Provider unavailable).');
       }
+      setAadhaarNumber('');
+      await loadKycOverview();
     } catch (err) {
-      const msg = err.response?.data?.message || 'Failed to initiate Aadhaar verification.';
-      setAadhaarError(msg);
+      showBanner('error', err.response?.data?.message || 'Failed to initiate Aadhaar verification.');
+      await loadKycOverview();
     } finally {
-      setIsSubmittingAadhaar(false);
+      setBusy(false);
     }
   };
 
-  // ============================================================
-  // STEP 2 OTP: VERIFY AADHAAR OTP
-  // ============================================================
+  // 2B. Verify Aadhaar OTP
   const handleVerifyAadhaarOtp = async (e) => {
-    e?.preventDefault();
-    if (!aadhaarOtp || aadhaarOtp.trim().length !== 6) {
-      setAadhaarOtpError('Please enter the complete 6-digit Aadhaar OTP.');
-      return;
+    e.preventDefault();
+    setFeedback(null);
+    const cleanOtp = aadhaarOtp.trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      return showBanner('error', 'Enter a valid 6-digit numeric Aadhaar OTP.');
     }
 
-    setIsVerifyingAadhaarOtp(true);
-    setAadhaarOtpError(null);
-    setFeedback(null);
-
+    setBusy(true);
     try {
       const res = await api.post('/kyc/aadhaar/verify-otp', {
-        otp: aadhaarOtp.trim()
+        otp: cleanOtp,
+        clientId: aadhaarClientId
       });
-
-      if (res.data?.success) {
-        if (typeof navigator !== 'undefined' && navigator.vibrate) {
-          try {
-            navigator.vibrate([100, 50, 150]);
-          } catch (_) {}
-        }
-        setAadhaarOtp('');
-        setIsAadhaarOtpActive(false);
-        setFeedback({
-          type: 'success',
-          text: 'Aadhaar verified successfully! Please enter your personal details to complete KYC.'
-        });
-        await fetchKycStatus();
-        setCurrentStep(3); // Proceed to Step 3: Details
-      }
+      showBanner('success', res.data?.message || 'Aadhaar verified successfully!');
+      setAadhaarOtp('');
+      setAadhaarOtpSent(false);
+      await loadKycOverview();
     } catch (err) {
-      const msg = err.response?.data?.message || 'Invalid Aadhaar OTP entered. Check your email or use sandbox code 123456.';
-      setAadhaarOtpError(msg);
+      showBanner('error', err.response?.data?.message || 'Aadhaar OTP verification failed.');
+      await loadKycOverview();
     } finally {
-      setIsVerifyingAadhaarOtp(false);
+      setBusy(false);
     }
   };
 
+  // 2C. Resend Aadhaar OTP
   const handleResendAadhaarOtp = async () => {
-    if (aadhaarCooldown > 0) return;
-    setAadhaarOtpError(null);
+    if (resendCooldown > 0 || busy) return;
+    setFeedback(null);
+    setBusy(true);
     try {
       const res = await api.post('/kyc/aadhaar/resend-otp');
-      if (res.data?.success) {
-        setAadhaarCooldown(res.data.data?.resend_cooldown_seconds || 30);
-        setAadhaarExpiry(res.data.data?.expires_in_seconds || 300);
-        if (res.data.data?.masked_email) setMaskedEmail(res.data.data.masked_email);
-        setFeedback({
-          type: 'success',
-          text: res.data.message || 'New UIDAI verification OTP sent to your registered mobile and email.'
-        });
+      const d = res.data?.data || {};
+      if (d.client_id) setAadhaarClientId(d.client_id);
+      if (d.provider_unavailable) {
+        showBanner('warning', res.data?.message || 'Aadhaar provider currently unavailable.');
+      } else {
+        setResendCooldown(d.resend_cooldown_seconds || 30);
+        showBanner('success', res.data?.message || 'New Aadhaar OTP dispatched.');
       }
     } catch (err) {
-      setAadhaarOtpError(err.response?.data?.message || 'Failed to resend Aadhaar OTP.');
+      showBanner('error', err.response?.data?.message || 'Unable to resend Aadhaar OTP.');
+    } finally {
+      setBusy(false);
     }
   };
 
-  // ============================================================
-  // STEP 3: SUBMIT PROFILE & NOMINEE DETAILS
-  // ============================================================
-  const handleSubmitDetails = async (e) => {
-    e?.preventDefault();
-    const errors = {};
-
-    if (!parentName.trim()) {
-      errors.parentName = `${parentRelation}'s Name is required.`;
-    }
-    if (!maritalStatus) {
-      errors.maritalStatus = 'Marital status is required.';
-    }
-    if (!occupationType) {
-      errors.occupationType = 'Occupation type is required.';
-    }
-    if (!annualIncome) {
-      errors.annualIncome = 'Annual income range is required.';
-    }
-
-    if (nomineeRelation && nomineeRelation !== 'None') {
-      if (!nomineeName.trim()) {
-        errors.nomineeName = "Nominee's Name is required.";
-      }
-      if (!nomineeDob) {
-        errors.nomineeDob = "Nominee's Date of Birth is required.";
-      }
-    }
-
-    if (!isTaxResidentIndia || isPep || !otpEkycDeclaration) {
-      errors.declarations = 'Please confirm all regulatory declarations to proceed.';
-    }
-
-    if (Object.keys(errors).length > 0) {
-      setDetailsErrors(errors);
-      return;
-    }
-
-    setDetailsErrors({});
-    setIsSubmittingDetails(true);
+  // 3. Save Personal Details
+  const handleSavePersonalDetails = async (e) => {
+    e.preventDefault();
     setFeedback(null);
+    if (!personalForm.full_name || personalForm.full_name.trim().length < 2) {
+      return showBanner('error', 'Full Name is required.');
+    }
+    if (!personalForm.date_of_birth) {
+      return showBanner('error', 'Date of Birth is required.');
+    }
+    if (!personalForm.father_name || personalForm.father_name.trim().length < 2) {
+      return showBanner('error', "Father's Name is required.");
+    }
+    if (!personalForm.address || personalForm.address.trim().length < 5) {
+      return showBanner('error', 'Complete residential address is required.');
+    }
+    if (!/^\d{6}$/.test(String(personalForm.postal_code || '').trim())) {
+      return showBanner('error', 'PIN Code must be a valid 6-digit number.');
+    }
 
+    setBusy(true);
     try {
-      const res = await api.post('/kyc/details', {
-        parentRelation,
-        parentName: parentName.trim(),
-        maritalStatus,
-        occupationType,
-        annualIncome,
-        nomineeRelation,
-        nomineeName: nomineeName.trim(),
-        nomineeDob: nomineeDob || null,
-        hasDisability,
-        isTaxResidentIndia,
-        isPep,
-        otpEkycDeclaration
+      const res = await api.put('/kyc/personal-details', personalForm);
+      showBanner('success', res.data?.message || 'Personal details saved successfully.');
+      await loadKycOverview();
+    } catch (err) {
+      showBanner('error', err.response?.data?.message || 'Failed to save personal details.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Document attachment helper
+  const handleUploadDocument = async (e) => {
+    e.preventDefault();
+    setFeedback(null);
+    if (!docType) return;
+    setBusy(true);
+    try {
+      await api.post('/kyc/documents', {
+        document_type: docType,
+        document_image: docRefInput.trim() || `${docType.toLowerCase().replace(/\s+/g, '_')}_${Date.now()}`
       });
-
-      if (res.data?.success) {
-        setFeedback({
-          type: 'success',
-          text: res.data.message || 'KYC Details submitted successfully! Your wallet is ready.'
-        });
-        await fetchKycStatus();
-        setCurrentStep(4); // Proceed to Step 4: Limit Upgrade / Ready Screen
-      }
+      setDocRefInput('');
+      showBanner('success', `${docType} added to your KYC record.`);
+      await loadKycOverview();
     } catch (err) {
-      const msg = err.response?.data?.message || 'Failed to submit profile details. Please try again.';
-      setDetailsErrors({ submit: msg });
+      showBanner('error', err.response?.data?.message || 'Failed to attach document.');
     } finally {
-      setIsSubmittingDetails(false);
+      setBusy(false);
     }
   };
 
-  // ============================================================
-  // STEP 4: UPGRADE WALLET LIMIT
-  // ============================================================
-  const handleUpgradeLimit = async (tier) => {
-    setIsUpgradingLimit(true);
+  const handleDeleteDocument = async (docId) => {
+    setBusy(true);
+    try {
+      await api.delete(`/kyc/documents/${docId}`);
+      showBanner('success', 'Pending document removed.');
+      await loadKycOverview();
+    } catch (err) {
+      showBanner('error', err.response?.data?.message || 'Unable to delete document.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // 4. Verify Bank Account
+  const handleVerifyBank = async (e) => {
+    e.preventDefault();
     setFeedback(null);
+    const acc = bankForm.accountNumber.replace(/\D/g, '');
+    const ifsc = bankForm.ifscCode.trim().toUpperCase();
+    if (bankForm.accountHolderName.trim().length < 2) {
+      return showBanner('error', 'Account Holder Name is required.');
+    }
+    if (bankForm.bankName.trim().length < 2) {
+      return showBanner('error', 'Bank Name is required.');
+    }
+    if (acc.length < 9 || acc.length > 18) {
+      return showBanner('error', 'Account Number must be between 9 and 18 numeric digits.');
+    }
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc)) {
+      return showBanner('error', 'Invalid IFSC code format (e.g. HDFC0001234).');
+    }
+
+    setBusy(true);
     try {
-      const res = await api.post('/kyc/wallet/upgrade-limit', { tier });
-      if (res.data?.success) {
-        setFeedback({
-          type: 'success',
-          text: res.data.message || 'Wallet limit updated successfully!'
-        });
-        await fetchKycStatus();
-        setCurrentStep(5); // Proceed to Step 5: Active Wallet Dashboard
+      const res = await api.post('/kyc/bank/verify', {
+        accountHolderName: bankForm.accountHolderName.trim(),
+        bankName: bankForm.bankName.trim(),
+        accountNumber: acc,
+        ifscCode: ifsc
+      });
+      const d = res.data?.data || {};
+      if (d.provider_unavailable) {
+        showBanner('warning', res.data?.message || 'Bank details saved as Pending (Provider unavailable).');
+      } else {
+        showBanner('success', res.data?.message || 'Bank account verified successfully.');
       }
+      setBankForm((prev) => ({ ...prev, accountNumber: '' }));
+      await loadKycOverview();
     } catch (err) {
-      console.error('Upgrade limit error:', err);
+      showBanner('error', err.response?.data?.message || 'Bank account verification failed.');
+      await loadKycOverview();
     } finally {
-      setIsUpgradingLimit(false);
+      setBusy(false);
     }
   };
 
-  // ============================================================
-  // RESET KYC FOR DEMO TESTING
-  // ============================================================
-  const handleResetKyc = async () => {
-    if (!window.confirm('Reset KYC to unverified state to test the complete PhonePe flow again?')) return;
+  // 5. Final KYC Application Submission
+  const handleSubmitApplication = async (e) => {
+    e.preventDefault();
+    setFeedback(null);
+    if (!finalConsent) {
+      return showBanner('error', 'Please accept the KYC declaration & regulatory consent before submitting.');
+    }
+    setBusy(true);
     try {
-      await api.post('/kyc/reset-demo');
-      setPanNumber('');
-      setDateOfBirth('');
-      setAadhaarNumber('');
-      setPanOtp('');
-      setAadhaarOtp('');
-      setIsPanOtpActive(false);
-      setIsAadhaarOtpActive(false);
-      setParentName('');
-      setNomineeName('');
-      setNomineeDob('');
-      setFeedback({ type: 'success', text: 'KYC reset to initial state. You can now test the complete flow.' });
-      setCurrentStep(1);
-      await fetchKycStatus();
-    } catch (_) {}
+      const res = await api.post('/kyc/submit', { consent: true });
+      showBanner('success', res.data?.message || 'KYC application submitted!');
+      await loadKycOverview();
+    } catch (err) {
+      showBanner('error', err.response?.data?.message || 'Unable to submit KYC application.');
+      await loadKycOverview();
+    } finally {
+      setBusy(false);
+    }
   };
 
-  if (loading) {
+  if (loading && !kycState) {
     return (
-      <div style={{ textAlign: 'center', padding: '60px 20px', color: '#A9BDD7' }}>
-        <RefreshCw size={30} className="animate-spin" style={{ margin: '0 auto 14px auto', color: '#00D5FF' }} />
-        <div style={{ fontSize: '15px', fontWeight: '600', color: '#FFFFFF' }}>Loading PhonePe-Style Wallet KYC...</div>
-        <div style={{ fontSize: '12px', color: '#6B87A8', marginTop: '4px' }}>Connecting to verification engine with Nodemailer OTP</div>
+      <div style={cardStyle}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', color: '#A9BDD7' }}>
+          <RefreshCw size={18} className="spin" />
+          <span>Loading unified KYC Verification center...</span>
+        </div>
       </div>
     );
   }
 
-  const isPanVerified = kycData?.kyc?.pan_verification_status === 'Verified';
-  const isAadhaarVerified = kycData?.kyc?.aadhaar_verification_status === 'Verified';
-  const verifiedPanNumber = kycData?.kyc?.pan_number || panNumber || 'GSSPP4232F';
-  const verifiedPanName = kycData?.kyc?.pan_name || fullName || 'GOPAL PARMAR';
+  const overallStatus = kycState?.overall_status || 'not_started';
+  const completionPct = Number(kycState?.completion_percentage || 0);
+  const pan = kycState?.pan || {};
+  const aadhaar = kycState?.aadhaar || {};
+  const personal = kycState?.personal_details || {};
+  const bank = kycState?.bank || {};
+  const app = kycState?.application || {};
+  const docs = kycState?.documents || [];
+  const eligibility = kycState?.wallet_eligibility || {};
 
   return (
-    <div style={{ maxWidth: '640px', margin: '0 auto', padding: '10px 0 50px 0' }}>
-      {/* Top App Header with Back navigation */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '12px 0 20px 0',
-          borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
-          marginBottom: '20px'
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+    <div style={pageStackStyle}>
+      {/* Hero Banner */}
+      <div style={heroBannerStyle}>
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <h2 style={{ margin: 0, fontSize: '20px', fontWeight: '800', color: '#FFFFFF' }}>
+              Unified KYC Verification
+            </h2>
+            <StatusPill status={overallStatus} />
+          </div>
+          <p style={{ margin: '6px 0 0', fontSize: '13px', color: '#A9BDD7' }}>
+            Complete PAN, Aadhaar OTP, Personal Details &amp; Bank verification to unlock Full KYC Wallet Limits.
+          </p>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+          <div style={walletPillStyle}>
+            <Wallet size={15} color="#00D5FF" />
+            <span>
+              Tier: <strong style={{ color: '#FFFFFF' }}>{eligibility.walletTier || 'Minimum KYC'}</strong>
+            </span>
+          </div>
           <button
-            onClick={() => navigate('/app')}
-            style={{
-              background: 'rgba(255, 255, 255, 0.06)',
-              border: 'none',
-              borderRadius: '50%',
-              width: '38px',
-              height: '38px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              color: '#FFFFFF',
-              cursor: 'pointer'
-            }}
-            title="Back to Customer Dashboard"
+            type="button"
+            onClick={loadKycOverview}
+            disabled={loading || busy}
+            style={secondaryBtnStyle(loading || busy)}
           >
-            <ArrowLeft size={18} />
+            <RefreshCw size={14} className={loading ? 'spin' : ''} /> Refresh
           </button>
-          <div>
-            <h1 style={{ fontSize: '18px', fontWeight: '800', color: '#FFFFFF', margin: 0, letterSpacing: '-0.3px' }}>
-              ApnaPay Wallet KYC
-            </h1>
-            <p style={{ fontSize: '12px', color: '#8BA0BD', margin: '2px 0 0 0' }}>
-              PhonePe-Style Instant E-KYC Verification
-            </p>
-          </div>
-        </div>
-
-        {/* Reset button for demo testing */}
-        <button
-          onClick={handleResetKyc}
-          className="auth-button secondary"
-          style={{ width: 'auto', padding: '0 12px', height: '32px', fontSize: '11px', margin: 0, display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-          title="Reset flow to step 1 for testing"
-        >
-          <RotateCcw size={12} />
-          <span>Reset Demo</span>
-        </button>
-      </div>
-
-      {/* 3-Milestone Stepper (PAN -> Aadhaar -> Details) as seen in PhonePe Video */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          position: 'relative',
-          padding: '0 20px',
-          marginBottom: '28px'
-        }}
-      >
-        {/* Background Connecting Line */}
-        <div
-          style={{
-            position: 'absolute',
-            top: '16px',
-            left: '45px',
-            right: '45px',
-            height: '2px',
-            background: 'rgba(255, 255, 255, 0.12)',
-            zIndex: 1
-          }}
-        />
-        {/* Active Fill Line */}
-        <div
-          style={{
-            position: 'absolute',
-            top: '16px',
-            left: '45px',
-            width:
-              currentStep >= 5
-                ? 'calc(100% - 90px)'
-                : currentStep >= 3
-                ? 'calc(100% - 90px)'
-                : currentStep === 2
-                ? 'calc(50% - 45px)'
-                : '0%',
-            height: '2px',
-            background: 'linear-gradient(90deg, #10B981, #00D5FF)',
-            zIndex: 2,
-            transition: 'width 0.4s ease'
-          }}
-        />
-
-        {/* Milestone 1: PAN */}
-        <div style={{ zIndex: 3, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px' }}>
-          <div
-            style={{
-              width: '32px',
-              height: '32px',
-              borderRadius: '50%',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontSize: '13px',
-              fontWeight: '800',
-              background: isPanVerified ? '#10B981' : currentStep === 1 ? '#00D5FF' : '#1A293E',
-              color: isPanVerified || currentStep === 1 ? '#050D1B' : '#6B87A8',
-              boxShadow: currentStep === 1 ? '0 0 14px rgba(0, 213, 255, 0.4)' : isPanVerified ? '0 0 12px rgba(16, 185, 129, 0.4)' : 'none'
-            }}
-          >
-            {isPanVerified ? <Check size={16} strokeWidth={3} /> : '1'}
-          </div>
-          <span style={{ fontSize: '11px', fontWeight: '700', color: currentStep === 1 ? '#00D5FF' : isPanVerified ? '#10B981' : '#6B87A8' }}>
-            PAN
-          </span>
-        </div>
-
-        {/* Milestone 2: Aadhaar */}
-        <div style={{ zIndex: 3, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px' }}>
-          <div
-            style={{
-              width: '32px',
-              height: '32px',
-              borderRadius: '50%',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontSize: '13px',
-              fontWeight: '800',
-              background: isAadhaarVerified ? '#10B981' : currentStep === 2 ? '#00D5FF' : '#1A293E',
-              color: isAadhaarVerified || currentStep === 2 ? '#050D1B' : '#6B87A8',
-              boxShadow: currentStep === 2 ? '0 0 14px rgba(0, 213, 255, 0.4)' : isAadhaarVerified ? '0 0 12px rgba(16, 185, 129, 0.4)' : 'none'
-            }}
-          >
-            {isAadhaarVerified ? <Check size={16} strokeWidth={3} /> : '2'}
-          </div>
-          <span style={{ fontSize: '11px', fontWeight: '700', color: currentStep === 2 ? '#00D5FF' : isAadhaarVerified ? '#10B981' : '#6B87A8' }}>
-            Aadhaar
-          </span>
-        </div>
-
-        {/* Milestone 3: Details */}
-        <div style={{ zIndex: 3, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px' }}>
-          <div
-            style={{
-              width: '32px',
-              height: '32px',
-              borderRadius: '50%',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              fontSize: '13px',
-              fontWeight: '800',
-              background: currentStep >= 4 ? '#10B981' : currentStep === 3 ? '#00D5FF' : '#1A293E',
-              color: currentStep >= 4 || currentStep === 3 ? '#050D1B' : '#6B87A8',
-              boxShadow: currentStep === 3 ? '0 0 14px rgba(0, 213, 255, 0.4)' : currentStep >= 4 ? '0 0 12px rgba(16, 185, 129, 0.4)' : 'none'
-            }}
-          >
-            {currentStep >= 4 ? <Check size={16} strokeWidth={3} /> : '3'}
-          </div>
-          <span style={{ fontSize: '11px', fontWeight: '700', color: currentStep === 3 ? '#00D5FF' : currentStep >= 4 ? '#10B981' : '#6B87A8' }}>
-            Details
-          </span>
         </div>
       </div>
 
-      {/* Global Feedback Banner */}
+      {/* Feedback Banner */}
       {feedback && (
         <div
-          style={{
-            background: feedback.type === 'success' ? 'rgba(16, 185, 129, 0.14)' : 'rgba(239, 68, 68, 0.14)',
-            border: `1px solid ${feedback.type === 'success' ? '#10B981' : '#EF4444'}`,
-            borderRadius: '10px',
-            padding: '10px 14px',
-            marginBottom: '18px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '10px',
-            fontSize: '12px',
-            color: feedback.type === 'success' ? '#34D399' : '#FCA5A5'
-          }}
+          style={
+            feedback.type === 'success'
+              ? successBannerStyle
+              : feedback.type === 'warning'
+              ? {
+                  background: 'rgba(245, 158, 11, 0.12)',
+                  border: '1px solid rgba(245, 158, 11, 0.40)',
+                  borderRadius: '12px',
+                  padding: '14px 16px',
+                  display: 'flex',
+                  gap: '10px',
+                  alignItems: 'flex-start',
+                  color: '#FDE68A',
+                  fontSize: '13px'
+                }
+              : errorBannerStyle
+          }
         >
-          {feedback.type === 'success' ? <CheckCircle2 size={16} /> : <AlertCircle size={16} />}
+          <AlertCircle size={17} style={{ flexShrink: 0, marginTop: '1px' }} />
           <span>{feedback.text}</span>
         </div>
       )}
 
-      {/* ============================================================ */}
-      {/* STEP 1: PAN CARD DETAILS & OTP VERIFICATION */}
-      {/* ============================================================ */}
-      {currentStep === 1 && !isPanOtpActive && (
-        <div className="dashboard-card" style={{ padding: '24px', borderRadius: '16px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '18px' }}>
-            <div>
-              <h2 style={{ fontSize: '16px', fontWeight: '800', color: '#FFFFFF', margin: 0 }}>
-                Enter PAN Card Details
-              </h2>
-              <p style={{ fontSize: '12px', color: '#8BA0BD', margin: '3px 0 0 0' }}>
-                As mandated by RBI guidelines for wallet e-KYC
-              </p>
-            </div>
+      {/* Unified Section Tabs */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+        {TABS.map((t) => {
+          const Icon = t.icon;
+          const active = activeTab === t.id;
+          return (
             <button
-              onClick={handleFillDemoPan}
-              className="quick-chip"
-              style={{
-                background: 'rgba(0, 213, 255, 0.12)',
-                border: '1px solid rgba(0, 213, 255, 0.35)',
-                color: '#00D5FF',
-                padding: '4px 10px',
-                borderRadius: '8px',
-                fontSize: '11px',
-                fontWeight: '700',
-                cursor: 'pointer'
+              key={t.id}
+              type="button"
+              onClick={() => {
+                setActiveTab(t.id);
+                setFeedback(null);
               }}
+              style={tabBtnStyle(active)}
             >
-              Fill Demo PAN
+              <Icon size={15} />
+              {t.label}
             </button>
+          );
+        })}
+      </div>
+
+      {/* ================= 1. KYC DASHBOARD ================= */}
+      {activeTab === 'dashboard' && (
+        <>
+          <div style={cardStyle}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+              <div>
+                <div style={{ fontSize: '12px', fontWeight: '700', color: '#A9BDD7', textTransform: 'uppercase' }}>
+                  Verification Completion Progress
+                </div>
+                <div style={{ fontSize: '26px', fontWeight: '800', color: '#FFFFFF', marginTop: '4px' }}>
+                  {completionPct}% Complete
+                </div>
+              </div>
+              <div style={{ textAlign: 'right' }}>
+                <div style={{ fontSize: '12px', color: '#A9BDD7' }}>Last Verification Date</div>
+                <div style={{ fontSize: '13.5px', fontWeight: '700', color: '#FFFFFF', marginTop: '2px' }}>
+                  {kycState?.last_verification_date
+                    ? new Date(kycState.last_verification_date).toLocaleString('en-IN')
+                    : 'Not verified yet'}
+                </div>
+              </div>
+            </div>
+
+            <div style={{ width: '100%', height: '10px', background: '#071426', borderRadius: '999px', overflow: 'hidden', border: '1px solid #17385D' }}>
+              <div
+                style={{
+                  width: `${Math.min(100, Math.max(0, completionPct))}%`,
+                  height: '100%',
+                  background: completionPct === 100
+                    ? 'linear-gradient(90deg, #00C48C, #00E599)'
+                    : 'linear-gradient(90deg, #087BFF, #00D5FF)',
+                  transition: 'width 0.3s ease'
+                }}
+              />
+            </div>
+
+            <div style={{ ...subCardStyle, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+              <div>
+                <div style={{ fontSize: '12px', fontWeight: '700', color: '#00D5FF' }}>
+                  NEXT RECOMMENDED ACTION
+                </div>
+                <div style={{ fontSize: '13.5px', color: '#FFFFFF', fontWeight: '600', marginTop: '3px' }}>
+                  {app.next_required_action || 'Complete PAN Verification'}
+                </div>
+                {eligibility.restrictionMessage && (
+                  <div style={{ fontSize: '12px', color: '#A9BDD7', marginTop: '4px' }}>
+                    Wallet Note: {eligibility.restrictionMessage}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => navigate('/app/wallet')}
+                style={secondaryBtnStyle(false)}
+              >
+                <Wallet size={14} /> View Wallet Limits
+              </button>
+            </div>
           </div>
 
-          <form onSubmit={handleSubmitPan}>
-            {/* PAN Card Number */}
-            <div style={{ marginBottom: '16px' }}>
-              <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#CFDFEE', marginBottom: '6px' }}>
-                PAN Card Number
-              </label>
-              <div style={{ position: 'relative' }}>
-                <input
-                  type="text"
-                  maxLength={10}
-                  value={panNumber}
-                  onChange={(e) => setPanNumber(e.target.value.toUpperCase())}
-                  placeholder="e.g. ABCDE1234F"
-                  className="auth-input"
-                  style={{
-                    letterSpacing: '2px',
-                    fontWeight: '700',
-                    textTransform: 'uppercase',
-                    borderColor: panErrors.panNumber ? '#EF4444' : 'rgba(255, 255, 255, 0.14)'
-                  }}
-                />
+          {/* 4 Verification Pillars Grid */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: '16px' }}>
+            {[
+              {
+                key: 'pan',
+                title: '1. PAN Verification',
+                status: pan.status,
+                detail: pan.masked_number ? `PAN: ${pan.masked_number}` : 'Not submitted yet',
+                sub: pan.provider_message || 'Income Tax / NSDL PAN Check',
+                tab: 'pan'
+              },
+              {
+                key: 'aadhaar',
+                title: '2. Aadhaar Verification',
+                status: aadhaar.status,
+                detail: aadhaar.masked_number ? `Aadhaar: ${aadhaar.masked_number}` : 'Consent + UIDAI OTP required',
+                sub: aadhaar.provider_message || 'Encrypted & Masked Storage',
+                tab: 'aadhaar'
+              },
+              {
+                key: 'personal',
+                title: '3. Personal Details',
+                status: personal.status,
+                detail: personal.city && personal.postal_code ? `${personal.city} - ${personal.postal_code}` : 'Profile & Address pending',
+                sub: personal.father_name ? `S/O / D/O: ${personal.father_name}` : 'Name, DOB, Address, PIN',
+                tab: 'personal'
+              },
+              {
+                key: 'bank',
+                title: '4. Bank Account',
+                status: bank.status,
+                detail: bank.masked_account_number ? `${bank.bank_name || 'Bank'} (${bank.masked_account_number})` : 'Account + IFSC check pending',
+                sub: bank.ifsc ? `IFSC: ${bank.ifsc}` : 'Penny-drop / Authorized verification',
+                tab: 'bank'
+              }
+            ].map((item) => (
+              <div key={item.key} style={cardStyle}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                  <strong style={{ fontSize: '14px', color: '#FFFFFF' }}>{item.title}</strong>
+                  <StatusPill status={item.status} />
+                </div>
+                <div style={{ fontSize: '13px', fontWeight: '700', color: '#00D5FF' }}>{item.detail}</div>
+                <div style={{ fontSize: '12px', color: '#A9BDD7', minHeight: '32px' }}>{item.sub}</div>
+                <button type="button" onClick={() => setActiveTab(item.tab)} style={secondaryBtnStyle(false)}>
+                  Open Step <ArrowRight size={14} />
+                </button>
               </div>
-              {panErrors.panNumber && (
-                <div style={{ color: '#EF4444', fontSize: '11px', marginTop: '4px' }}>{panErrors.panNumber}</div>
+            ))}
+          </div>
+
+          {/* Summary of Documents & Recent History */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '16px' }}>
+            <div style={cardStyle}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <strong style={{ fontSize: '15px', color: '#FFFFFF' }}>Submitted Documents ({docs.length})</strong>
+                <button type="button" onClick={() => setActiveTab('personal')} style={secondaryBtnStyle(false)}>
+                  Manage
+                </button>
+              </div>
+              {docs.length === 0 ? (
+                <div style={{ fontSize: '13px', color: '#A9BDD7' }}>No supporting documents uploaded yet.</div>
+              ) : (
+                docs.slice(0, 4).map((d) => (
+                  <div key={d.id} style={{ ...subCardStyle, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontSize: '13px', color: '#FFFFFF', fontWeight: '600' }}>{d.document_type}</span>
+                    <StatusPill status={d.document_status} />
+                  </div>
+                ))
               )}
             </div>
 
-            {/* Full Name as per PAN */}
-            <div style={{ marginBottom: '16px' }}>
-              <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#CFDFEE', marginBottom: '6px' }}>
-                Full Name (as per PAN)
-              </label>
+            <div style={cardStyle}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <strong style={{ fontSize: '15px', color: '#FFFFFF' }}>Recent Verification History</strong>
+                <button type="button" onClick={() => setActiveTab('history')} style={secondaryBtnStyle(false)}>
+                  View All
+                </button>
+              </div>
+              {historyList.length === 0 ? (
+                <div style={{ fontSize: '13px', color: '#A9BDD7' }}>No verification events recorded yet.</div>
+              ) : (
+                historyList.slice(0, 4).map((h) => (
+                  <div key={h.id} style={subCardStyle}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', fontWeight: '700', color: '#00D5FF' }}>
+                      <span>{h.action || h.action_type}</span>
+                      <span style={{ color: '#A9BDD7' }}>{new Date(h.created_at).toLocaleDateString('en-IN')}</span>
+                    </div>
+                    <div style={{ fontSize: '12px', color: '#E2ECFF', marginTop: '4px' }}>{h.remarks || `Status: ${h.new_status}`}</div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* ================= 2. PAN VERIFICATION ================= */}
+      {activeTab === 'pan' && (
+        <div style={cardStyle}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: '17px', fontWeight: '800', color: '#FFFFFF' }}>
+                Step 1: PAN Card Verification
+              </h3>
+              <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#A9BDD7' }}>
+                Validated against authorized provider API. Masked &amp; AES-256 encrypted at rest.
+              </p>
+            </div>
+            <StatusPill status={pan.status} />
+          </div>
+
+          {pan.masked_number && (
+            <div style={subCardStyle}>
+              <div style={{ fontSize: '12.5px', color: '#A9BDD7' }}>
+                Recorded PAN: <strong style={{ color: '#FFFFFF' }}>{pan.masked_number}</strong> &bull; Name:{' '}
+                <strong style={{ color: '#FFFFFF' }}>{pan.verified_name || panFullName}</strong>
+              </div>
+              {pan.provider_message && (
+                <div style={{ fontSize: '12px', color: '#00D5FF', marginTop: '4px' }}>
+                  Provider Status: {pan.provider_message}
+                </div>
+              )}
+            </div>
+          )}
+
+          <form onSubmit={handleVerifyPan} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px' }}>
+            <div>
+              <label style={labelStyle}>PAN Number</label>
               <input
                 type="text"
-                value={fullName}
-                onChange={(e) => setFullName(e.target.value)}
-                placeholder="Enter your full name"
-                className="auth-input"
-                style={{ borderColor: panErrors.fullName ? '#EF4444' : 'rgba(255, 255, 255, 0.14)' }}
+                maxLength={10}
+                placeholder="ABCDE1234F"
+                value={panNumber}
+                onChange={(e) => setPanNumber(e.target.value.toUpperCase())}
+                style={inputStyle}
+                required
               />
-              {panErrors.fullName && (
-                <div style={{ color: '#EF4444', fontSize: '11px', marginTop: '4px' }}>{panErrors.fullName}</div>
-              )}
             </div>
-
-            {/* Date of Birth */}
-            <div style={{ marginBottom: '18px' }}>
-              <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#CFDFEE', marginBottom: '6px' }}>
-                Date of Birth (as per PAN)
-              </label>
+            <div>
+              <label style={labelStyle}>Full Name (As per PAN)</label>
+              <input
+                type="text"
+                placeholder="Enter Full Name"
+                value={panFullName}
+                onChange={(e) => setPanFullName(e.target.value)}
+                style={inputStyle}
+                required
+              />
+            </div>
+            <div>
+              <label style={labelStyle}>Date of Birth</label>
               <input
                 type="date"
-                value={dateOfBirth}
-                onChange={(e) => setDateOfBirth(e.target.value)}
-                className="auth-input"
-                style={{ borderColor: panErrors.dateOfBirth ? '#EF4444' : 'rgba(255, 255, 255, 0.14)' }}
+                value={panDob}
+                onChange={(e) => setPanDob(e.target.value)}
+                style={inputStyle}
+                required
               />
-              {panErrors.dateOfBirth && (
-                <div style={{ color: '#EF4444', fontSize: '11px', marginTop: '4px' }}>{panErrors.dateOfBirth}</div>
-              )}
             </div>
-
-            {/* Consent Notice */}
-            <div
-              style={{
-                fontSize: '11px',
-                color: '#6B87A8',
-                lineHeight: '1.5',
-                padding: '10px 12px',
-                background: 'rgba(255, 255, 255, 0.03)',
-                borderRadius: '8px',
-                marginBottom: '20px'
-              }}
-            >
-              By proceeding further, you allow ApnaPay to verify your PAN details with NSDL / Income Tax Department and download your KYC records.
-            </div>
-
-            {panErrors.submit && (
-              <div style={{ color: '#EF4444', fontSize: '12px', marginBottom: '14px', textAlign: 'center' }}>
-                {panErrors.submit}
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={isSubmittingPan}
-              className="auth-button primary"
-              style={{
-                width: '100%',
-                height: '46px',
-                fontSize: '14px',
-                fontWeight: '700',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '8px'
-              }}
-            >
-              {isSubmittingPan ? (
-                <>
-                  <RefreshCw size={16} className="animate-spin" />
-                  <span>Verifying PAN with NSDL...</span>
-                </>
-              ) : (
-                <>
-                  <span>Verify PAN Details</span>
-                  <ArrowRight size={16} />
-                </>
-              )}
-            </button>
-          </form>
-        </div>
-      )}
-
-      {/* STEP 1 OTP SUB-STEP */}
-      {currentStep === 1 && isPanOtpActive && (
-        <div className="dashboard-card" style={{ padding: '24px', borderRadius: '16px' }}>
-          <div style={{ textAlign: 'center', marginBottom: '20px' }}>
-            <div
-              style={{
-                width: '50px',
-                height: '50px',
-                borderRadius: '50%',
-                background: 'rgba(0, 213, 255, 0.15)',
-                color: '#00D5FF',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                margin: '0 auto 12px auto'
-              }}
-            >
-              <Smartphone size={24} />
-            </div>
-            <h2 style={{ fontSize: '17px', fontWeight: '800', color: '#FFFFFF', margin: 0 }}>
-              Enter PAN Verification OTP
-            </h2>
-            <p style={{ fontSize: '12px', color: '#8BA0BD', margin: '4px 0 0 0' }}>
-              OTP dispatched to registered mobile ({maskedPhone}) and email ({maskedEmail})
-            </p>
-          </div>
-
-          <form onSubmit={handleVerifyPanOtp}>
-            <div style={{ marginBottom: '18px' }}>
-              <input
-                type="text"
-                maxLength={6}
-                value={panOtp}
-                onChange={(e) => setPanOtp(e.target.value.replace(/\D/g, ''))}
-                placeholder="• • • • • •"
-                className="auth-input"
-                style={{
-                  textAlign: 'center',
-                  fontSize: '22px',
-                  letterSpacing: '8px',
-                  fontWeight: '800',
-                  borderColor: panOtpError ? '#EF4444' : 'rgba(0, 213, 255, 0.4)'
-                }}
-                autoFocus
-              />
-              {panOtpError && (
-                <div style={{ color: '#EF4444', fontSize: '12px', marginTop: '6px', textAlign: 'center' }}>
-                  {panOtpError}
-                </div>
-              )}
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '20px' }}>
-              <span style={{ fontSize: '12px', color: '#8BA0BD' }}>
-                Expires in: <strong style={{ color: '#00D5FF' }}>{formatTimer(panExpiry)}</strong>
-              </span>
-              <button
-                type="button"
-                onClick={handleResendPanOtp}
-                disabled={panCooldown > 0}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  fontSize: '12px',
-                  fontWeight: '700',
-                  color: panCooldown > 0 ? '#5A7394' : '#00D5FF',
-                  cursor: panCooldown > 0 ? 'default' : 'pointer'
-                }}
-              >
-                {panCooldown > 0 ? `Resend OTP in ${panCooldown}s` : 'Resend OTP to Email & Phone'}
-              </button>
-            </div>
-
-            <button
-              type="submit"
-              disabled={isVerifyingPanOtp || panOtp.length !== 6}
-              className="auth-button primary"
-              style={{
-                width: '100%',
-                height: '46px',
-                fontSize: '14px',
-                fontWeight: '700',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '8px'
-              }}
-            >
-              {isVerifyingPanOtp ? (
-                <>
-                  <RefreshCw size={16} className="animate-spin" />
-                  <span>Verifying Code...</span>
-                </>
-              ) : (
-                <>
-                  <span>Verify OTP & Continue</span>
-                  <ArrowRight size={16} />
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setIsPanOtpActive(false)}
-              style={{
-                width: '100%',
-                background: 'none',
-                border: 'none',
-                color: '#8BA0BD',
-                fontSize: '12px',
-                marginTop: '12px',
-                cursor: 'pointer'
-              }}
-            >
-              Edit PAN Details
-            </button>
-          </form>
-        </div>
-      )}
-
-      {/* ============================================================ */}
-      {/* STEP 2: AADHAAR CARD DETAILS & OTP VERIFICATION */}
-      {/* ============================================================ */}
-      {currentStep === 2 && !isAadhaarOtpActive && (
-        <div className="dashboard-card" style={{ padding: '24px', borderRadius: '16px' }}>
-          {/* Green Verified PAN Banner as seen in PhonePe Video */}
-          <div
-            style={{
-              background: 'rgba(16, 185, 129, 0.1)',
-              border: '1px solid rgba(16, 185, 129, 0.3)',
-              borderRadius: '12px',
-              padding: '12px 16px',
-              marginBottom: '20px'
-            }}
-          >
-            <div style={{ fontSize: '11px', color: '#A9BDD7', marginBottom: '3px' }}>
-              Enter Aadhaar with the same name as on your PAN
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#10B981', fontWeight: '800', fontSize: '13px' }}>
-              <CheckCircle2 size={16} />
-              <span>{verifiedPanNumber} : {verifiedPanName}</span>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px' }}>
-            <span style={{ fontSize: '13px', fontWeight: '700', color: '#FFFFFF' }}>Choose type</span>
-            <button
-              onClick={handleFillDemoAadhaar}
-              className="quick-chip"
-              style={{
-                background: 'rgba(0, 213, 255, 0.12)',
-                border: '1px solid rgba(0, 213, 255, 0.35)',
-                color: '#00D5FF',
-                padding: '4px 10px',
-                borderRadius: '8px',
-                fontSize: '11px',
-                fontWeight: '700',
-                cursor: 'pointer'
-              }}
-            >
-              Fill Demo Aadhaar
-            </button>
-          </div>
-
-          {/* Radio Options: Aadhaar vs Aadhaar VID */}
-          <div style={{ display: 'flex', gap: '20px', marginBottom: '18px' }}>
-            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#CFDFEE', fontSize: '13px', cursor: 'pointer' }}>
-              <input
-                type="radio"
-                name="idType"
-                checked={idType === 'aadhaar'}
-                onChange={() => setIdType('aadhaar')}
-              />
-              <span>Aadhaar</span>
-            </label>
-            <label style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#CFDFEE', fontSize: '13px', cursor: 'pointer' }}>
-              <input
-                type="radio"
-                name="idType"
-                checked={idType === 'vid'}
-                onChange={() => setIdType('vid')}
-              />
-              <span>Aadhaar VID</span>
-            </label>
-          </div>
-
-          <form onSubmit={handleSubmitAadhaar}>
-            <div style={{ marginBottom: '16px' }}>
-              <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#CFDFEE', marginBottom: '6px' }}>
-                {idType === 'aadhaar' ? 'Enter 12 digit Aadhaar number' : 'Enter 16 digit Aadhaar Virtual ID'}
-              </label>
-              <input
-                type="text"
-                value={aadhaarNumber}
-                onChange={(e) => setAadhaarNumber(formatAadhaarInput(e.target.value))}
-                placeholder={idType === 'aadhaar' ? '0000 0000 0000' : '0000 0000 0000 0000'}
-                className="auth-input"
-                style={{
-                  letterSpacing: '2px',
-                  fontWeight: '700',
-                  borderColor: aadhaarError ? '#EF4444' : 'rgba(255, 255, 255, 0.14)'
-                }}
-              />
-              {aadhaarError && (
-                <div style={{ color: '#EF4444', fontSize: '11px', marginTop: '4px' }}>{aadhaarError}</div>
-              )}
-            </div>
-
-            {/* Consent Checkbox */}
-            <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', marginBottom: '22px' }}>
-              <input
-                type="checkbox"
-                id="aadhaarConsent"
-                checked={aadhaarConsent}
-                onChange={(e) => setAadhaarConsent(e.target.checked)}
-                style={{ marginTop: '3px', cursor: 'pointer' }}
-              />
-              <label htmlFor="aadhaarConsent" style={{ fontSize: '12px', color: '#A9BDD7', lineHeight: '1.4', cursor: 'pointer' }}>
-                I agree to the Aadhaar consent and authorize ApnaPay to authenticate my identity via UIDAI e-KYC service.
+            <div style={{ gridColumn: '1 / -1' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: '#A9BDD7', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={panConsent}
+                  onChange={(e) => setPanConsent(e.target.checked)}
+                />
+                I authorize ApnaPay to verify my PAN details with an authorized NSDL/Income Tax verification provider.
               </label>
             </div>
-
-            <button
-              type="submit"
-              disabled={isSubmittingAadhaar}
-              className="auth-button primary"
-              style={{
-                width: '100%',
-                height: '46px',
-                fontSize: '14px',
-                fontWeight: '700',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '8px'
-              }}
-            >
-              {isSubmittingAadhaar ? (
-                <>
-                  <RefreshCw size={16} className="animate-spin" />
-                  <span>Connecting to UIDAI Gateway...</span>
-                </>
-              ) : (
-                <>
-                  <span>Continue to Verify</span>
-                  <ArrowRight size={16} />
-                </>
-              )}
-            </button>
-          </form>
-        </div>
-      )}
-
-      {/* STEP 2 OTP SUB-STEP */}
-      {currentStep === 2 && isAadhaarOtpActive && (
-        <div className="dashboard-card" style={{ padding: '24px', borderRadius: '16px' }}>
-          <div style={{ textAlign: 'center', marginBottom: '20px' }}>
-            <div
-              style={{
-                width: '50px',
-                height: '50px',
-                borderRadius: '50%',
-                background: 'rgba(16, 185, 129, 0.15)',
-                color: '#10B981',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                margin: '0 auto 12px auto'
-              }}
-            >
-              <Key size={24} />
-            </div>
-            <h2 style={{ fontSize: '17px', fontWeight: '800', color: '#FFFFFF', margin: 0 }}>
-              Enter UIDAI Aadhaar OTP
-            </h2>
-            <p style={{ fontSize: '12px', color: '#8BA0BD', margin: '4px 0 0 0' }}>
-              OTP sent to your Aadhaar-registered mobile ({maskedPhone}) and email ({maskedEmail})
-            </p>
-          </div>
-
-          <form onSubmit={handleVerifyAadhaarOtp}>
-            <div style={{ marginBottom: '18px' }}>
-              <input
-                type="text"
-                maxLength={6}
-                value={aadhaarOtp}
-                onChange={(e) => setAadhaarOtp(e.target.value.replace(/\D/g, ''))}
-                placeholder="• • • • • •"
-                className="auth-input"
-                style={{
-                  textAlign: 'center',
-                  fontSize: '22px',
-                  letterSpacing: '8px',
-                  fontWeight: '800',
-                  borderColor: aadhaarOtpError ? '#EF4444' : 'rgba(16, 185, 129, 0.4)'
-                }}
-                autoFocus
-              />
-              {aadhaarOtpError && (
-                <div style={{ color: '#EF4444', fontSize: '12px', marginTop: '6px', textAlign: 'center' }}>
-                  {aadhaarOtpError}
-                </div>
-              )}
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '20px' }}>
-              <span style={{ fontSize: '12px', color: '#8BA0BD' }}>
-                Expires in: <strong style={{ color: '#10B981' }}>{formatTimer(aadhaarExpiry)}</strong>
-              </span>
-              <button
-                type="button"
-                onClick={handleResendAadhaarOtp}
-                disabled={aadhaarCooldown > 0}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  fontSize: '12px',
-                  fontWeight: '700',
-                  color: aadhaarCooldown > 0 ? '#5A7394' : '#00D5FF',
-                  cursor: aadhaarCooldown > 0 ? 'default' : 'pointer'
-                }}
-              >
-                {aadhaarCooldown > 0 ? `Resend OTP in ${aadhaarCooldown}s` : 'Resend Aadhaar OTP'}
+            <div style={{ gridColumn: '1 / -1', maxWidth: '280px' }}>
+              <button type="submit" disabled={busy} style={primaryBtnStyle(busy)}>
+                {busy ? 'Verifying PAN...' : 'Verify PAN Now'}
               </button>
             </div>
-
-            <button
-              type="submit"
-              disabled={isVerifyingAadhaarOtp || aadhaarOtp.length !== 6}
-              className="auth-button primary"
-              style={{
-                width: '100%',
-                height: '46px',
-                fontSize: '14px',
-                fontWeight: '700',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '8px'
-              }}
-            >
-              {isVerifyingAadhaarOtp ? (
-                <>
-                  <RefreshCw size={16} className="animate-spin" />
-                  <span>Verifying UIDAI Authentication...</span>
-                </>
-              ) : (
-                <>
-                  <span>Verify & Proceed to Details</span>
-                  <ArrowRight size={16} />
-                </>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setIsAadhaarOtpActive(false)}
-              style={{
-                width: '100%',
-                background: 'none',
-                border: 'none',
-                color: '#8BA0BD',
-                fontSize: '12px',
-                marginTop: '12px',
-                cursor: 'pointer'
-              }}
-            >
-              Edit Aadhaar Number
-            </button>
           </form>
         </div>
       )}
 
-      {/* ============================================================ */}
-      {/* STEP 3: DETAILS (PhonePe Wallet Profile Details) */}
-      {/* ============================================================ */}
-      {currentStep === 3 && (
-        <div className="dashboard-card" style={{ padding: '24px', borderRadius: '16px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '18px' }}>
+      {/* ================= 3. AADHAAR VERIFICATION ================= */}
+      {activeTab === 'aadhaar' && (
+        <div style={cardStyle}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
             <div>
-              <h2 style={{ fontSize: '16px', fontWeight: '800', color: '#FFFFFF', margin: 0 }}>
-                Personal & Regulatory Details
-              </h2>
-              <p style={{ fontSize: '12px', color: '#8BA0BD', margin: '3px 0 0 0' }}>
-                Complete profile information to activate wallet limits
+              <h3 style={{ margin: 0, fontSize: '17px', fontWeight: '800', color: '#FFFFFF' }}>
+                Step 2: Aadhaar Verification (Authorized UIDAI OTP)
+              </h3>
+              <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#A9BDD7' }}>
+                Explicit consent required. Aadhaar numbers and OTPs are never stored in plain text.
               </p>
             </div>
-            <button
-              onClick={handleFillDemoDetails}
-              className="quick-chip"
-              style={{
-                background: 'rgba(0, 213, 255, 0.12)',
-                border: '1px solid rgba(0, 213, 255, 0.35)',
-                color: '#00D5FF',
-                padding: '4px 10px',
-                borderRadius: '8px',
-                fontSize: '11px',
-                fontWeight: '700',
-                cursor: 'pointer'
-              }}
-            >
-              Fill Demo Details
-            </button>
+            <StatusPill status={aadhaar.status} />
           </div>
 
-          <form onSubmit={handleSubmitDetails}>
-            {/* Parent Details */}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 2fr', gap: '10px', marginBottom: '16px' }}>
-              <div>
-                <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#CFDFEE', marginBottom: '6px' }}>
-                  Parent Details
-                </label>
-                <select
-                  value={parentRelation}
-                  onChange={(e) => setParentRelation(e.target.value)}
-                  className="auth-input"
-                  style={{ height: '42px', cursor: 'pointer' }}
+          <div style={{ ...subCardStyle, display: 'flex', alignItems: 'center', gap: '10px', fontSize: '12.5px', color: '#A9BDD7' }}>
+            <Lock size={16} color="#00E599" style={{ flexShrink: 0 }} />
+            <span>
+              Security Policy: Only masked digits ({aadhaar.masked_number || 'XXXX-XXXX-XXXX'}) are displayed. Full digits are encrypted via AES-256 and OTPs are verified exclusively against the provider.
+            </span>
+          </div>
+
+          {aadhaar.provider_message && (
+            <div style={{ ...subCardStyle, fontSize: '12.5px', color: '#00D5FF' }}>
+              Latest Provider Response: {aadhaar.provider_message}
+            </div>
+          )}
+
+          <form onSubmit={handleGenerateAadhaarOtp} style={{ display: 'flex', flexDirection: 'column', gap: '14px', maxWidth: '520px' }}>
+            <div>
+              <label style={labelStyle}>12-Digit Aadhaar Number</label>
+              <input
+                type="password"
+                maxLength={12}
+                placeholder="Enter 12-digit Aadhaar Number"
+                value={aadhaarNumber}
+                onChange={(e) => setAadhaarNumber(e.target.value.replace(/\D/g, ''))}
+                style={inputStyle}
+              />
+            </div>
+
+            <label style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', fontSize: '13px', color: '#A9BDD7', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={aadhaarConsent}
+                onChange={(e) => setAadhaarConsent(e.target.checked)}
+                style={{ marginTop: '3px' }}
+              />
+              <span>
+                I voluntarily give my explicit consent to verify my Aadhaar number via UIDAI/authorized KYC provider OTP authentication.
+              </span>
+            </label>
+
+            <div style={{ maxWidth: '260px' }}>
+              <button type="submit" disabled={busy || !aadhaarConsent} style={primaryBtnStyle(busy || !aadhaarConsent)}>
+                {busy ? 'Requesting OTP...' : 'Generate Aadhaar OTP'}
+              </button>
+            </div>
+          </form>
+
+          {(aadhaarOtpSent || aadhaarClientId) && (
+            <form
+              onSubmit={handleVerifyAadhaarOtp}
+              style={{ ...subCardStyle, display: 'flex', flexDirection: 'column', gap: '12px', maxWidth: '520px', marginTop: '6px' }}
+            >
+              <strong style={{ fontSize: '14px', color: '#FFFFFF' }}>Enter 6-Digit UIDAI Aadhaar OTP</strong>
+              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                <input
+                  type="text"
+                  maxLength={6}
+                  placeholder="6-digit OTP"
+                  value={aadhaarOtp}
+                  onChange={(e) => setAadhaarOtp(e.target.value.replace(/\D/g, ''))}
+                  style={{ ...inputStyle, flex: '1 1 180px' }}
+                />
+                <button type="submit" disabled={busy} style={{ ...emeraldBtnStyle(busy), width: 'auto', flex: '0 0 auto' }}>
+                  Verify OTP
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResendAadhaarOtp}
+                  disabled={resendCooldown > 0 || busy}
+                  style={secondaryBtnStyle(resendCooldown > 0 || busy)}
                 >
-                  <option value="Father">Father</option>
-                  <option value="Mother">Mother</option>
-                  <option value="Spouse">Spouse</option>
+                  {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend OTP'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
+
+      {/* ================= 4. PERSONAL DETAILS & DOCUMENTS ================= */}
+      {activeTab === 'personal' && (
+        <>
+          <div style={cardStyle}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '17px', fontWeight: '800', color: '#FFFFFF' }}>
+                  Step 3: Personal &amp; Address Details
+                </h3>
+                <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#A9BDD7' }}>
+                  Saved securely against your authenticated ApnaPay profile and KYC record.
+                </p>
+              </div>
+              <StatusPill status={personal.status} />
+            </div>
+
+            <form onSubmit={handleSavePersonalDetails} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px' }}>
+              <div>
+                <label style={labelStyle}>Full Name</label>
+                <input
+                  type="text"
+                  value={personalForm.full_name}
+                  onChange={(e) => setPersonalForm({ ...personalForm, full_name: e.target.value })}
+                  style={inputStyle}
+                  required
+                />
+              </div>
+              <div>
+                <label style={labelStyle}>Date of Birth</label>
+                <input
+                  type="date"
+                  value={personalForm.date_of_birth}
+                  onChange={(e) => setPersonalForm({ ...personalForm, date_of_birth: e.target.value })}
+                  style={inputStyle}
+                  required
+                />
+              </div>
+              <div>
+                <label style={labelStyle}>Gender</label>
+                <select
+                  value={personalForm.gender}
+                  onChange={(e) => setPersonalForm({ ...personalForm, gender: e.target.value })}
+                  style={selectStyle}
+                >
+                  <option value="Male">Male</option>
+                  <option value="Female">Female</option>
+                  <option value="Other">Other</option>
                 </select>
               </div>
               <div>
-                <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#CFDFEE', marginBottom: '6px' }}>
-                  {parentRelation}'s Name
-                </label>
+                <label style={labelStyle}>Father's Name</label>
                 <input
                   type="text"
-                  value={parentName}
-                  onChange={(e) => setParentName(e.target.value)}
-                  placeholder={`Enter ${parentRelation.toLowerCase()}'s full name`}
-                  className="auth-input"
-                  style={{ height: '42px', borderColor: detailsErrors.parentName ? '#EF4444' : 'rgba(255, 255, 255, 0.14)' }}
+                  placeholder="Father's Full Name"
+                  value={personalForm.father_name}
+                  onChange={(e) => setPersonalForm({ ...personalForm, father_name: e.target.value })}
+                  style={inputStyle}
+                  required
                 />
-                {detailsErrors.parentName && (
-                  <div style={{ color: '#EF4444', fontSize: '11px', marginTop: '4px' }}>{detailsErrors.parentName}</div>
-                )}
               </div>
-            </div>
-
-            {/* Marital Status */}
-            <div style={{ marginBottom: '16px' }}>
-              <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#CFDFEE', marginBottom: '6px' }}>
-                Your Marital Status
-              </label>
-              <select
-                value={maritalStatus}
-                onChange={(e) => setMaritalStatus(e.target.value)}
-                className="auth-input"
-                style={{ height: '42px', cursor: 'pointer' }}
-              >
-                <option value="Single">Single</option>
-                <option value="Married">Married</option>
-                <option value="Other">Other</option>
-              </select>
-            </div>
-
-            {/* Occupation Type */}
-            <div style={{ marginBottom: '16px' }}>
-              <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#CFDFEE', marginBottom: '6px' }}>
-                Your Occupation Type
-              </label>
-              <select
-                value={occupationType}
-                onChange={(e) => setOccupationType(e.target.value)}
-                className="auth-input"
-                style={{ height: '42px', cursor: 'pointer' }}
-              >
-                <option value="Salaried">Salaried</option>
-                <option value="Self-Employed">Self-Employed</option>
-                <option value="Business">Business</option>
-                <option value="Student">Student</option>
-                <option value="Retired">Retired</option>
-                <option value="Homemaker">Homemaker</option>
-              </select>
-            </div>
-
-            {/* Annual Income */}
-            <div style={{ marginBottom: '16px' }}>
-              <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#CFDFEE', marginBottom: '6px' }}>
-                Your Annual Income
-              </label>
-              <select
-                value={annualIncome}
-                onChange={(e) => setAnnualIncome(e.target.value)}
-                className="auth-input"
-                style={{ height: '42px', cursor: 'pointer' }}
-              >
-                <option value="0 to 1 Lakh">0 to 1 Lakh</option>
-                <option value="1 to 5 Lakhs">1 to 5 Lakhs</option>
-                <option value="5 to 10 Lakhs">5 to 10 Lakhs</option>
-                <option value="Above 10 Lakhs">Above 10 Lakhs</option>
-              </select>
-            </div>
-
-            {/* Nominee (Optional) */}
-            <div style={{ padding: '14px', background: 'rgba(255, 255, 255, 0.02)', borderRadius: '10px', marginBottom: '18px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px' }}>
-                <label style={{ fontSize: '12px', fontWeight: '700', color: '#CFDFEE' }}>
-                  Nominee (optional)
-                </label>
-                <span style={{ fontSize: '11px', color: '#6B87A8' }}>Recommended for wallet security</span>
+              <div style={{ gridColumn: '1 / -1' }}>
+                <label style={labelStyle}>Residential Address</label>
+                <input
+                  type="text"
+                  placeholder="House / Street / Locality"
+                  value={personalForm.address}
+                  onChange={(e) => setPersonalForm({ ...personalForm, address: e.target.value })}
+                  style={inputStyle}
+                  required
+                />
               </div>
-              <select
-                value={nomineeRelation}
-                onChange={(e) => setNomineeRelation(e.target.value)}
-                className="auth-input"
-                style={{ height: '42px', marginBottom: nomineeRelation && nomineeRelation !== 'None' ? '12px' : '0', cursor: 'pointer' }}
-              >
-                <option value="">Select Nominee</option>
-                <option value="Sibling">Sibling</option>
-                <option value="Father">Father</option>
-                <option value="Mother">Mother</option>
-                <option value="Spouse">Spouse</option>
-                <option value="Son">Son</option>
-                <option value="Daughter">Daughter</option>
-                <option value="None">None</option>
-              </select>
+              <div>
+                <label style={labelStyle}>City</label>
+                <input
+                  type="text"
+                  placeholder="City"
+                  value={personalForm.city}
+                  onChange={(e) => setPersonalForm({ ...personalForm, city: e.target.value })}
+                  style={inputStyle}
+                />
+              </div>
+              <div>
+                <label style={labelStyle}>State</label>
+                <input
+                  type="text"
+                  placeholder="State"
+                  value={personalForm.state}
+                  onChange={(e) => setPersonalForm({ ...personalForm, state: e.target.value })}
+                  style={inputStyle}
+                />
+              </div>
+              <div>
+                <label style={labelStyle}>PIN Code (6 Digits)</label>
+                <input
+                  type="text"
+                  maxLength={6}
+                  placeholder="400001"
+                  value={personalForm.postal_code}
+                  onChange={(e) => setPersonalForm({ ...personalForm, postal_code: e.target.value.replace(/\D/g, '') })}
+                  style={inputStyle}
+                  required
+                />
+              </div>
+              <div style={{ gridColumn: '1 / -1', maxWidth: '260px' }}>
+                <button type="submit" disabled={busy} style={primaryBtnStyle(busy)}>
+                  {busy ? 'Saving...' : 'Save Personal Details'}
+                </button>
+              </div>
+            </form>
+          </div>
 
-              {nomineeRelation && nomineeRelation !== 'None' && (
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '11px', color: '#8BA0BD', marginBottom: '4px' }}>
-                      {nomineeRelation}'s Name
-                    </label>
-                    <input
-                      type="text"
-                      value={nomineeName}
-                      onChange={(e) => setNomineeName(e.target.value)}
-                      placeholder="Full name"
-                      className="auth-input"
-                      style={{ height: '40px' }}
-                    />
+          {/* Supporting Documents Upload */}
+          <div style={cardStyle}>
+            <strong style={{ fontSize: '15px', color: '#FFFFFF' }}>Supporting KYC Documents</strong>
+            <form onSubmit={handleUploadDocument} style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'flex-end' }}>
+              <div style={{ flex: '1 1 200px' }}>
+                <label style={labelStyle}>Document Type</label>
+                <select value={docType} onChange={(e) => setDocType(e.target.value)} style={selectStyle}>
+                  <option value="PAN Card Copy">PAN Card Copy</option>
+                  <option value="Aadhaar Front">Aadhaar Front</option>
+                  <option value="Aadhaar Back">Aadhaar Back</option>
+                  <option value="Bank Passbook / Cancelled Cheque">Bank Passbook / Cancelled Cheque</option>
+                </select>
+              </div>
+              <div style={{ flex: '2 1 240px' }}>
+                <label style={labelStyle}>Document Reference / URL (Optional)</label>
+                <input
+                  type="text"
+                  placeholder="Secure document key or reference"
+                  value={docRefInput}
+                  onChange={(e) => setDocRefInput(e.target.value)}
+                  style={inputStyle}
+                />
+              </div>
+              <button type="submit" disabled={busy} style={{ ...secondaryBtnStyle(busy), height: '42px' }}>
+                <Upload size={14} /> Attach Document
+              </button>
+            </form>
+
+            {docs.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                {docs.map((d) => (
+                  <div key={d.id} style={{ ...subCardStyle, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
+                    <div>
+                      <div style={{ fontSize: '13px', fontWeight: '700', color: '#FFFFFF' }}>{d.document_type}</div>
+                      <div style={{ fontSize: '11.5px', color: '#A9BDD7' }}>
+                        Uploaded {new Date(d.created_at).toLocaleString('en-IN')}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                      <StatusPill status={d.document_status} />
+                      {String(d.document_status).toLowerCase() === 'pending' && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteDocument(d.id)}
+                          disabled={busy}
+                          style={secondaryBtnStyle(busy)}
+                          title="Remove pending document"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <div>
-                    <label style={{ display: 'block', fontSize: '11px', color: '#8BA0BD', marginBottom: '4px' }}>
-                      {nomineeRelation}'s Date of Birth
-                    </label>
-                    <input
-                      type="date"
-                      value={nomineeDob}
-                      onChange={(e) => setNomineeDob(e.target.value)}
-                      className="auth-input"
-                      style={{ height: '40px' }}
-                    />
-                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {/* ================= 5. BANK ACCOUNT VERIFICATION ================= */}
+      {activeTab === 'bank' && (
+        <div style={cardStyle}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: '17px', fontWeight: '800', color: '#FFFFFF' }}>
+                Step 4: Bank Account Verification
+              </h3>
+              <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#A9BDD7' }}>
+                Verify your bank account and IFSC with our authorized verification API. Account numbers are masked &amp; encrypted.
+              </p>
+            </div>
+            <StatusPill status={bank.status} />
+          </div>
+
+          {bank.masked_account_number && (
+            <div style={subCardStyle}>
+              <div style={{ fontSize: '12.5px', color: '#A9BDD7' }}>
+                Linked Account: <strong style={{ color: '#FFFFFF' }}>{bank.bank_name}</strong> ({bank.masked_account_number}) &bull; IFSC:{' '}
+                <strong style={{ color: '#FFFFFF' }}>{bank.ifsc}</strong>
+              </div>
+              {bank.provider_message && (
+                <div style={{ fontSize: '12px', color: '#00D5FF', marginTop: '4px' }}>
+                  Provider Status: {bank.provider_message}
                 </div>
               )}
             </div>
+          )}
 
-            {/* Disability Question as seen in PhonePe Video */}
-            <div style={{ marginBottom: '18px' }}>
-              <label style={{ display: 'block', fontSize: '12px', fontWeight: '700', color: '#CFDFEE', marginBottom: '8px' }}>
-                Are you a person with physical disability?
-              </label>
-              <div style={{ display: 'flex', gap: '24px' }}>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#CFDFEE', fontSize: '13px', cursor: 'pointer' }}>
-                  <input
-                    type="radio"
-                    name="disability"
-                    checked={hasDisability === 'Yes'}
-                    onChange={() => setHasDisability('Yes')}
-                  />
-                  <span>Yes</span>
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '6px', color: '#CFDFEE', fontSize: '13px', cursor: 'pointer' }}>
-                  <input
-                    type="radio"
-                    name="disability"
-                    checked={hasDisability === 'No'}
-                    onChange={() => setHasDisability('No')}
-                  />
-                  <span>No</span>
-                </label>
-              </div>
+          <form onSubmit={handleVerifyBank} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px' }}>
+            <div>
+              <label style={labelStyle}>Account Holder Name</label>
+              <input
+                type="text"
+                placeholder="Full Name as per Bank"
+                value={bankForm.accountHolderName}
+                onChange={(e) => setBankForm({ ...bankForm, accountHolderName: e.target.value })}
+                style={inputStyle}
+                required
+              />
             </div>
-
-            {/* 3 Declarations (Checkboxes) as seen in PhonePe Video */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '22px' }}>
-              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', fontSize: '11px', color: '#A9BDD7', lineHeight: '1.4', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={isTaxResidentIndia}
-                  onChange={(e) => setIsTaxResidentIndia(e.target.checked)}
-                  style={{ marginTop: '2px' }}
-                />
-                <span>I am a tax resident and national of India and not a resident or national of any other country</span>
-              </label>
-              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', fontSize: '11px', color: '#A9BDD7', lineHeight: '1.4', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={!isPep}
-                  onChange={(e) => setIsPep(!e.target.checked)}
-                  style={{ marginTop: '2px' }}
-                />
-                <span>I am neither a politically exposed person nor related to a politically exposed person</span>
-              </label>
-              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', fontSize: '11px', color: '#A9BDD7', lineHeight: '1.4', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={otpEkycDeclaration}
-                  onChange={(e) => setOtpEkycDeclaration(e.target.checked)}
-                  style={{ marginTop: '2px' }}
-                />
-                <span>I confirm that no other account has been opened using OTP based eKYC authentication</span>
-              </label>
+            <div>
+              <label style={labelStyle}>Bank Name</label>
+              <input
+                type="text"
+                placeholder="e.g. HDFC Bank / SBI"
+                value={bankForm.bankName}
+                onChange={(e) => setBankForm({ ...bankForm, bankName: e.target.value })}
+                style={inputStyle}
+                required
+              />
             </div>
-
-            {detailsErrors.declarations && (
-              <div style={{ color: '#EF4444', fontSize: '11px', marginBottom: '14px' }}>{detailsErrors.declarations}</div>
-            )}
-            {detailsErrors.submit && (
-              <div style={{ color: '#EF4444', fontSize: '12px', marginBottom: '14px', textAlign: 'center' }}>
-                {detailsErrors.submit}
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={isSubmittingDetails}
-              className="auth-button primary"
-              style={{
-                width: '100%',
-                height: '46px',
-                fontSize: '14px',
-                fontWeight: '700',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '8px'
-              }}
-            >
-              {isSubmittingDetails ? (
-                <>
-                  <RefreshCw size={16} className="animate-spin" />
-                  <span>Submitting Details...</span>
-                </>
-              ) : (
-                <>
-                  <span>Confirm & Proceed</span>
-                  <ArrowRight size={16} />
-                </>
-              )}
-            </button>
+            <div>
+              <label style={labelStyle}>Account Number</label>
+              <input
+                type="password"
+                maxLength={18}
+                placeholder="9 to 18 digit account number"
+                value={bankForm.accountNumber}
+                onChange={(e) => setBankForm({ ...bankForm, accountNumber: e.target.value.replace(/\D/g, '') })}
+                style={inputStyle}
+                required
+              />
+            </div>
+            <div>
+              <label style={labelStyle}>IFSC Code</label>
+              <input
+                type="text"
+                maxLength={11}
+                placeholder="HDFC0001234"
+                value={bankForm.ifscCode}
+                onChange={(e) => setBankForm({ ...bankForm, ifscCode: e.target.value.toUpperCase() })}
+                style={inputStyle}
+                required
+              />
+            </div>
+            <div style={{ gridColumn: '1 / -1', maxWidth: '280px' }}>
+              <button type="submit" disabled={busy} style={primaryBtnStyle(busy)}>
+                {busy ? 'Verifying Bank Account...' : 'Verify Bank Account'}
+              </button>
+            </div>
           </form>
         </div>
       )}
 
-      {/* ============================================================ */}
-      {/* STEP 4: WALLET LIMITS UPGRADE (PhonePe Frame 13 Comparison) */}
-      {/* ============================================================ */}
-      {currentStep === 4 && (
-        <div className="dashboard-card" style={{ padding: '28px 24px', borderRadius: '16px', textAlign: 'center' }}>
-          {/* Header Graphic */}
-          <div
-            style={{
-              width: '60px',
-              height: '60px',
-              borderRadius: '50%',
-              background: 'linear-gradient(135deg, rgba(0, 213, 255, 0.2), rgba(16, 185, 129, 0.2))',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              margin: '0 auto 16px auto',
-              color: '#00D5FF'
-            }}
-          >
-            <Wallet size={32} />
+      {/* ================= 6. KYC APPLICATION STATUS ================= */}
+      {activeTab === 'application' && (
+        <div style={cardStyle}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: '17px', fontWeight: '800', color: '#FFFFFF' }}>
+                Step 5: KYC Application Status &amp; Final Submission
+              </h3>
+              <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#A9BDD7' }}>
+                Review your verification checklist and submit your unified KYC application.
+              </p>
+            </div>
+            <StatusPill status={app.status || overallStatus} />
           </div>
 
-          <h2 style={{ fontSize: '19px', fontWeight: '800', color: '#FFFFFF', margin: '0 0 6px 0' }}>
-            Your wallet with ₹1 lakh limit is ready to use!
-          </h2>
-          <p style={{ fontSize: '12px', color: '#8BA0BD', margin: '0 0 24px 0' }}>
-            Identity verified via PAN & Aadhaar eKYC. Choose your preferred wallet tier below.
-          </p>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
+            <div style={subCardStyle}>
+              <div style={{ fontSize: '11px', color: '#A9BDD7', textTransform: 'uppercase' }}>Application ID</div>
+              <div style={{ fontSize: '14px', fontWeight: '800', color: '#00D5FF', marginTop: '4px' }}>
+                {app.application_ref_id || 'Draft (Not Submitted)'}
+              </div>
+            </div>
+            <div style={subCardStyle}>
+              <div style={{ fontSize: '11px', color: '#A9BDD7', textTransform: 'uppercase' }}>Submission Date</div>
+              <div style={{ fontSize: '14px', fontWeight: '700', color: '#FFFFFF', marginTop: '4px' }}>
+                {app.submission_date ? new Date(app.submission_date).toLocaleString('en-IN') : 'Not submitted'}
+              </div>
+            </div>
+            <div style={subCardStyle}>
+              <div style={{ fontSize: '11px', color: '#A9BDD7', textTransform: 'uppercase' }}>Next Required Action</div>
+              <div style={{ fontSize: '13px', fontWeight: '700', color: '#FFFFFF', marginTop: '4px' }}>
+                {app.next_required_action || 'Submit Application'}
+              </div>
+            </div>
+          </div>
 
-          {/* Comparison Card (Current vs Higher Limits) */}
-          <div
-            style={{
-              background: '#071529',
-              border: '1px solid rgba(255, 255, 255, 0.1)',
-              borderRadius: '14px',
-              overflow: 'hidden',
-              marginBottom: '26px',
-              textAlign: 'left'
-            }}
-          >
-            <div
-              style={{
-                padding: '12px 18px',
-                background: 'rgba(255, 255, 255, 0.03)',
-                borderBottom: '1px solid rgba(255, 255, 255, 0.06)',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '8px'
-              }}
-            >
-              <span style={{ fontSize: '13px', fontWeight: '800', color: '#FFFFFF' }}>
-                Unlock your wallet's full power
+          {app.rejection_reason && (
+            <div style={errorBannerStyle}>
+              <XCircle size={17} style={{ flexShrink: 0 }} />
+              <div>
+                <strong>Rejection Reason:</strong> {app.rejection_reason}
+              </div>
+            </div>
+          )}
+
+          {app.remarks && (
+            <div style={subCardStyle}>
+              <div style={{ fontSize: '11px', color: '#A9BDD7', textTransform: 'uppercase' }}>Compliance / Provider Remarks</div>
+              <div style={{ fontSize: '13px', color: '#FFFFFF', marginTop: '4px' }}>{app.remarks}</div>
+            </div>
+          )}
+
+          <form onSubmit={handleSubmitApplication} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+            <label style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', fontSize: '13px', color: '#A9BDD7', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={finalConsent}
+                onChange={(e) => setFinalConsent(e.target.checked)}
+                style={{ marginTop: '3px' }}
+              />
+              <span>
+                I confirm that all PAN, Aadhaar, Personal, and Bank Account details submitted are accurate and belong to me. I consent to RBI KYC compliance verification.
               </span>
-              <Zap size={14} color="#FBBF24" />
+            </label>
+
+            <div style={{ maxWidth: '320px' }}>
+              <button
+                type="submit"
+                disabled={busy || overallStatus === 'verified' || overallStatus === 'pending'}
+                style={emeraldBtnStyle(busy || overallStatus === 'verified' || overallStatus === 'pending')}
+              >
+                {overallStatus === 'verified'
+                  ? 'KYC Verified'
+                  : overallStatus === 'pending'
+                  ? 'Application Submitted (Pending)'
+                  : busy
+                  ? 'Submitting Application...'
+                  : 'Submit Unified KYC Application'}
+              </button>
             </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr 1fr', padding: '10px 16px', fontSize: '11px', color: '#6B87A8', borderBottom: '1px solid rgba(255, 255, 255, 0.04)' }}>
-              <span>FEATURE</span>
-              <span style={{ textAlign: 'center' }}>Current</span>
-              <span style={{ textAlign: 'center', color: '#00D5FF', fontWeight: '800' }}>HIGHER LIMITS</span>
-            </div>
-
-            <div style={{ padding: '8px 16px' }}>
-              <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr 1fr', padding: '10px 0', borderBottom: '1px solid rgba(255, 255, 255, 0.04)', fontSize: '12px' }}>
-                <span style={{ color: '#CFDFEE' }}>Balance limit</span>
-                <span style={{ textAlign: 'center', color: '#8BA0BD' }}>₹1 lakh</span>
-                <span style={{ textAlign: 'center', color: '#00D5FF', fontWeight: '800' }}>₹2 lakh</span>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr 1fr', padding: '10px 0', borderBottom: '1px solid rgba(255, 255, 255, 0.04)', fontSize: '12px' }}>
-                <span style={{ color: '#CFDFEE' }}>Yearly top-up limit</span>
-                <span style={{ textAlign: 'center', color: '#8BA0BD' }}>₹2 lakh</span>
-                <span style={{ textAlign: 'center', color: '#00D5FF', fontWeight: '800' }}>No limit</span>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr 1fr', padding: '10px 0', borderBottom: '1px solid rgba(255, 255, 255, 0.04)', fontSize: '12px' }}>
-                <span style={{ color: '#CFDFEE' }}>Validity</span>
-                <span style={{ textAlign: 'center', color: '#8BA0BD' }}>1 year</span>
-                <span style={{ textAlign: 'center', color: '#10B981', fontWeight: '800' }}>Lifetime</span>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr 1fr', padding: '10px 0', borderBottom: '1px solid rgba(255, 255, 255, 0.04)', fontSize: '12px' }}>
-                <span style={{ color: '#CFDFEE' }}>Top-up via credit card</span>
-                <span style={{ textAlign: 'center', color: '#10B981' }}>✓</span>
-                <span style={{ textAlign: 'center', color: '#10B981' }}>✓</span>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr 1fr', padding: '10px 0', fontSize: '12px' }}>
-                <span style={{ color: '#CFDFEE' }}>Withdraw & pay via UPI</span>
-                <span style={{ textAlign: 'center', color: '#10B981' }}>✓</span>
-                <span style={{ textAlign: 'center', color: '#10B981' }}>✓</span>
-              </div>
-            </div>
-          </div>
-
-          {/* Action Buttons */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-            <button
-              onClick={() => handleUpgradeLimit('HIGHER_LIMITS')}
-              disabled={isUpgradingLimit}
-              className="auth-button primary"
-              style={{
-                width: '100%',
-                height: '48px',
-                fontSize: '14px',
-                fontWeight: '800',
-                background: 'linear-gradient(135deg, #00D5FF 0%, #0077FF 100%)',
-                color: '#050D1B'
-              }}
-            >
-              {isUpgradingLimit ? (
-                <RefreshCw size={18} className="animate-spin" />
-              ) : (
-                'Upgrade to Higher Limits (₹2 Lakh)'
-              )}
-            </button>
-
-            <button
-              onClick={() => handleUpgradeLimit('STANDARD')}
-              disabled={isUpgradingLimit}
-              style={{
-                background: 'none',
-                border: 'none',
-                color: '#8BA0BD',
-                fontSize: '13px',
-                padding: '8px',
-                cursor: 'pointer'
-              }}
-            >
-              Continue with ₹1 Lakh Limit
-            </button>
-          </div>
+          </form>
         </div>
       )}
 
-      {/* ============================================================ */}
-      {/* STEP 5: ACTIVATED PHONEPE-STYLE APNAPAY WALLET SCREEN */}
-      {/* ============================================================ */}
-      {currentStep === 5 && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-          {/* Main Wallet Balance Card (PhonePe Video Frame 15) */}
-          <div
-            style={{
-              background: 'linear-gradient(135deg, #071F42 0%, #040D1D 100%)',
-              border: '1px solid rgba(0, 213, 255, 0.25)',
-              borderRadius: '18px',
-              padding: '24px',
-              position: 'relative',
-              overflow: 'hidden'
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
-              <span style={{ fontSize: '13px', color: '#A9BDD7', fontWeight: '600' }}>Wallet balance</span>
-              <span
-                style={{
-                  background: 'rgba(16, 185, 129, 0.15)',
-                  color: '#10B981',
-                  padding: '3px 8px',
-                  borderRadius: '6px',
-                  fontSize: '10px',
-                  fontWeight: '800'
-                }}
-              >
-                100% KYC VERIFIED
-              </span>
-            </div>
-
-            <div style={{ fontSize: '34px', fontWeight: '900', color: '#FFFFFF', marginBottom: '18px', letterSpacing: '-0.5px' }}>
-              ₹{Number(walletData?.available_balance || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-            </div>
-
-            {/* Limits Progress Bar */}
-            <div style={{ borderTop: '1px solid rgba(255, 255, 255, 0.08)', paddingTop: '14px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '12px', color: '#8BA0BD', marginBottom: '8px' }}>
-                <span>Added this year: <strong>₹0</strong></span>
-                <span>
-                  Yearly limit:{' '}
-                  <strong style={{ color: '#00D5FF' }}>
-                    {kycData?.kyc?.wallet_tier === 'HIGHER_LIMITS' ? 'Unlimited' : '₹2,00,000'}
-                  </strong>
-                </span>
-              </div>
-              <div style={{ height: '4px', background: 'rgba(255, 255, 255, 0.1)', borderRadius: '2px', overflow: 'hidden' }}>
-                <div style={{ width: '4%', height: '100%', background: '#00D5FF' }} />
-              </div>
+      {/* ================= 7. VERIFICATION HISTORY ================= */}
+      {activeTab === 'history' && (
+        <div style={cardStyle}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div>
+              <h3 style={{ margin: 0, fontSize: '17px', fontWeight: '800', color: '#FFFFFF' }}>
+                Verification Audit History
+              </h3>
+              <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#A9BDD7' }}>
+                Complete MySQL audit trail of your PAN, Aadhaar, Personal Details, Bank &amp; Compliance decisions.
+              </p>
             </div>
           </div>
 
-          {/* Quick Actions (3 Circular Buttons: Transfer, Add Money, Withdraw) */}
-          <div
-            className="dashboard-card"
-            style={{
-              padding: '18px 20px',
-              borderRadius: '16px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-around'
-            }}
-          >
-            {/* Transfer */}
-            <div
-              onClick={() => navigate('/app/transfers')}
-              style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px', cursor: 'pointer' }}
-            >
-              <div
-                style={{
-                  width: '48px',
-                  height: '48px',
-                  borderRadius: '50%',
-                  background: 'rgba(255, 255, 255, 0.06)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  color: '#FFFFFF'
-                }}
-              >
-                <Send size={20} />
-              </div>
-              <span style={{ fontSize: '12px', color: '#CFDFEE', fontWeight: '600' }}>Transfer</span>
-            </div>
-
-            {/* Add Money (Highlighted Primary) */}
-            <div
-              onClick={() => navigate('/app/wallet')}
-              style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px', cursor: 'pointer' }}
-            >
-              <div
-                style={{
-                  width: '52px',
-                  height: '52px',
-                  borderRadius: '50%',
-                  background: 'linear-gradient(135deg, #00D5FF 0%, #0077FF 100%)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  color: '#050D1B',
-                  boxShadow: '0 4px 14px rgba(0, 213, 255, 0.35)'
-                }}
-              >
-                <Plus size={24} strokeWidth={3} />
-              </div>
-              <span style={{ fontSize: '12px', color: '#00D5FF', fontWeight: '700' }}>Add money</span>
-            </div>
-
-            {/* Withdraw */}
-            <div
-              onClick={() => navigate('/app/banks')}
-              style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px', cursor: 'pointer' }}
-            >
-              <div
-                style={{
-                  width: '48px',
-                  height: '48px',
-                  borderRadius: '50%',
-                  background: 'rgba(255, 255, 255, 0.06)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  color: '#FFFFFF'
-                }}
-              >
-                <Download size={20} />
-              </div>
-              <span style={{ fontSize: '12px', color: '#CFDFEE', fontWeight: '600' }}>Withdraw</span>
-            </div>
-          </div>
-
-          {/* Feature List (Set auto top-up, QR, Settings, Past payments) */}
-          <div className="dashboard-card" style={{ padding: '8px 0', borderRadius: '16px' }}>
-            <div
-              onClick={() => navigate('/app/wallet')}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '14px 20px',
-                borderBottom: '1px solid rgba(255, 255, 255, 0.05)',
-                cursor: 'pointer'
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
-                <TrendingUp size={18} color="#00D5FF" />
-                <div>
-                  <div style={{ fontSize: '13px', fontWeight: '700', color: '#FFFFFF' }}>Set auto top-up</div>
-                  <div style={{ fontSize: '11px', color: '#6B87A8' }}>Auto top-up when balance runs low</div>
+          {historyList.length === 0 ? (
+            <div style={subCardStyle}>No verification events logged yet. Complete Step 1 (PAN Verification) to begin.</div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+              {historyList.map((h) => (
+                <div key={h.id} style={{ ...subCardStyle, display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
+                  <div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <strong style={{ fontSize: '13px', color: '#00D5FF' }}>{h.action || h.action_type}</strong>
+                      <StatusPill status={h.new_status} />
+                    </div>
+                    <div style={{ fontSize: '12.5px', color: '#FFFFFF', marginTop: '5px' }}>
+                      {h.remarks || `Transitioned from ${h.previous_status || 'initial'} to ${h.new_status}`}
+                    </div>
+                  </div>
+                  <div style={{ fontSize: '12px', color: '#A9BDD7' }}>
+                    {new Date(h.created_at).toLocaleString('en-IN')}
+                  </div>
                 </div>
-              </div>
-              <ChevronRight size={16} color="#6B87A8" />
+              ))}
             </div>
-
-            <div
-              onClick={() => navigate('/app/upi')}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '14px 20px',
-                borderBottom: '1px solid rgba(255, 255, 255, 0.05)',
-                cursor: 'pointer'
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
-                <QrCode size={18} color="#10B981" />
-                <div>
-                  <div style={{ fontSize: '13px', fontWeight: '700', color: '#FFFFFF' }}>View QR code</div>
-                  <div style={{ fontSize: '11px', color: '#6B87A8' }}>Receive payments instantly via Bharat QR</div>
-                </div>
-              </div>
-              <ChevronRight size={16} color="#6B87A8" />
-            </div>
-
-            <div
-              onClick={() => navigate('/app/profile')}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '14px 20px',
-                borderBottom: '1px solid rgba(255, 255, 255, 0.05)',
-                cursor: 'pointer'
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
-                <Settings size={18} color="#8BA0BD" />
-                <div>
-                  <div style={{ fontSize: '13px', fontWeight: '700', color: '#FFFFFF' }}>Wallet settings</div>
-                  <div style={{ fontSize: '11px', color: '#6B87A8' }}>Payment PIN, auto-debit & preferences</div>
-                </div>
-              </div>
-              <ChevronRight size={16} color="#6B87A8" />
-            </div>
-
-            <div
-              onClick={() => navigate('/app/transactions')}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '14px 20px',
-                cursor: 'pointer'
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
-                <History size={18} color="#A78BFA" />
-                <div>
-                  <div style={{ fontSize: '13px', fontWeight: '700', color: '#FFFFFF' }}>View past payments</div>
-                  <div style={{ fontSize: '11px', color: '#6B87A8' }}>Audited double-entry ledger statements</div>
-                </div>
-              </div>
-              <ChevronRight size={16} color="#6B87A8" />
-            </div>
-          </div>
+          )}
         </div>
       )}
     </div>

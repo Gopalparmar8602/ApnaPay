@@ -18,6 +18,8 @@ const {
   initiateAadhaarVerification,
   verifyAadhaarOtp,
   resendAadhaarOtp,
+  verifyBankAccountKyc,
+  getMyKycHistory,
   submitKycDetails,
   upgradeWalletLimit,
   resetKycDemo
@@ -49,6 +51,15 @@ router.post("/aadhaar/verify-otp", verifyAadhaarOtp);
 
 // POST /api/v1/kyc/aadhaar/resend-otp - Resend Aadhaar OTP
 router.post("/aadhaar/resend-otp", resendAadhaarOtp);
+
+// ======================================
+// 2B. STEP 4: BANK ACCOUNT VERIFICATION
+// ======================================
+// POST /api/v1/kyc/bank/verify - Verify Bank Account & IFSC via authorized provider
+router.post("/bank/verify", verifyBankAccountKyc);
+
+// GET /api/v1/kyc/history - User KYC Verification Audit Timeline
+router.get("/history", getMyKycHistory);
 
 // ======================================
 // 3. STEP 3: PHONEPE WALLET KYC DETAILS

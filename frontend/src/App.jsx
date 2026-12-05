@@ -39,7 +39,6 @@ import CustomerCreditCardPage from './pages/customer/CustomerCreditCardPage';
 import CustomerVirtualAccountPage from './pages/customer/CustomerVirtualAccountPage';
 import CustomerChallanPage from './pages/customer/CustomerChallanPage';
 import CustomerDigiGoldPage from './pages/customer/CustomerDigiGoldPage';
-import CustomerVerificationPage from './pages/customer/CustomerVerificationPage';
 import SipManagement from './pages/SipManagement';
 import QrManagement from './pages/QrManagement';
 import Dashboard from './pages/Dashboard';
@@ -348,13 +347,7 @@ function App() {
               />
               <Route
                 path="/app/verification"
-                element={
-                  <ProtectedRoute>
-                    <DashboardLayout title="KYC & Verification Suite" subtitle="Instant PAN, Aadhaar OTP, Bank, UPI, GSTIN & Vehicle Checks">
-                      <CustomerVerificationPage />
-                    </DashboardLayout>
-                  </ProtectedRoute>
-                }
+                element={<Navigate to="/app/kyc" replace />}
               />
               <Route
                 path="/app/qr"

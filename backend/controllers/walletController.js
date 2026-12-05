@@ -1,6 +1,7 @@
 const db = require('../config/db');
 const { verifyUserMpin } = require('../services/mpinService');
 const razorpayService = require('../services/razorpayService');
+const { getCentralKycEligibility } = require('../services/kycService');
 
 // Helper: Format amount as Indian Rupee string
 const formatCurrency = (amount, currency = 'INR') => {
@@ -75,17 +76,9 @@ exports.getWalletOverview = async (req, res) => {
         const creditCount = parseInt(stats.credit_count || 0, 10);
         const debitCount = parseInt(stats.debit_count || 0, 10);
 
-        // 3. Fetch latest KYC status
-        const [kycRows] = await db.execute(
-            `SELECT verification_status
-             FROM kyc_records
-             WHERE user_id = ?
-             ORDER BY created_at DESC
-             LIMIT 1`,
-            [userId]
-        );
-
-        const kycStatus = kycRows.length > 0 ? kycRows[0].verification_status : 'unverified';
+        // 3. Fetch central KYC status & eligibility
+        const kycEligibility = await getCentralKycEligibility(userId);
+        const kycStatus = kycEligibility.kycStatus;
 
         // 3b. Fetch owner identity & primary UPI VPA for Wallet QR
         let ownerName = 'ApnaPay User';
@@ -128,6 +121,7 @@ exports.getWalletOverview = async (req, res) => {
                 formattedBalance: formatCurrency(balance, wallet.currency),
                 status: wallet.status,
                 kycStatus,
+                kycEligibility,
                 stats: {
                     totalCredit,
                     formattedTotalCredit: formatCurrency(totalCredit, wallet.currency),
@@ -617,25 +611,17 @@ exports.getWalletLimits = async (req, res) => {
         const wallet = wallets[0];
         const currentBalance = toDecimal(wallet.available_balance);
 
-        // Fetch latest KYC verification status
-        const [kycRows] = await db.execute(
-            `SELECT verification_status
-             FROM kyc_records
-             WHERE user_id = ?
-             ORDER BY created_at DESC
-             LIMIT 1`,
-            [userId]
-        );
+        // Fetch central KYC eligibility & financial limits
+        const kycEligibility = await getCentralKycEligibility(userId);
+        const kycStatus = kycEligibility.kycStatus;
+        const isFullKyc = kycEligibility.isFullKyc;
 
-        const kycStatus = kycRows.length > 0 ? kycRows[0].verification_status : 'unverified';
-        const isFullKyc = kycStatus === 'verified';
-
-        // Set financial limits based on RBI / PPI fintech guidelines
-        const walletTier = isFullKyc ? 'Full KYC' : 'Minimum KYC';
-        const maxWalletBalance = isFullKyc ? 200000.00 : 10000.00;
-        const perTransactionLimit = isFullKyc ? 100000.00 : 10000.00;
-        const dailyTransactionLimit = isFullKyc ? 200000.00 : 20000.00;
-        const monthlyTransactionLimit = isFullKyc ? 500000.00 : 50000.00;
+        // Set financial limits based on RBI / PPI fintech guidelines via Central KYC Eligibility
+        const walletTier = kycEligibility.walletTier;
+        const maxWalletBalance = kycEligibility.maxWalletBalance;
+        const perTransactionLimit = kycEligibility.perTransactionLimit;
+        const dailyTransactionLimit = kycEligibility.dailyTransactionLimit;
+        const monthlyTransactionLimit = kycEligibility.monthlyTransactionLimit;
 
         // Calculate current utilization for Today and Current Month from ledger_entries
         const [todayDebitRows] = await db.execute(
@@ -668,6 +654,8 @@ exports.getWalletLimits = async (req, res) => {
                 currency: wallet.currency,
                 kycStatus,
                 walletTier,
+                isFullKyc,
+                restrictionMessage: kycEligibility.restrictionMessage,
                 currentBalance,
                 formattedCurrentBalance: formatCurrency(currentBalance, wallet.currency),
                 maxBalance: maxWalletBalance,
@@ -755,18 +743,14 @@ exports.addMoney = async (req, res) => {
         const prevBal = parseFloat(wallet.available_balance) || 0;
         const newBal = toDecimal(prevBal + amount);
 
-        const [kycRows] = await connection.execute(
-            'SELECT verification_status FROM kyc_records WHERE user_id = ? ORDER BY created_at DESC LIMIT 1',
-            [userId]
-        );
-        const kycStatus = kycRows.length > 0 ? kycRows[0].verification_status : 'unverified';
-        const maxCap = kycStatus === 'verified' ? 200000 : 100000;
+        const kycEligibility = await getCentralKycEligibility(userId);
+        const maxCap = kycEligibility.isFullKyc ? 200000 : 100000;
         if (newBal > maxCap) {
             await connection.rollback();
             const headroom = Math.max(0, maxCap - prevBal);
             return res.status(400).json({
                 success: false,
-                message: `Wallet capacity exceeded (${formatCurrency(maxCap)} max). You can add up to ${formatCurrency(headroom)}.`
+                message: `Wallet capacity exceeded (${formatCurrency(maxCap)} max). You can add up to ${formatCurrency(headroom)}.${kycEligibility.restrictionMessage ? ' ' + kycEligibility.restrictionMessage : ''}`
             });
         }
 
@@ -850,6 +834,7 @@ exports.createRazorpayTransferOrder = async (req, res) => {
         }
 
         const rawRecipient = String(req.body?.recipient || '').trim();
+        const passedRecipientName = String(req.body?.recipientName || '').trim().slice(0, 120) || null;
         const amount = parseFloat(req.body?.amount);
         const note = String(req.body?.note || '').trim().slice(0, 120);
 
@@ -869,6 +854,8 @@ exports.createRazorpayTransferOrder = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Cannot transfer money to your own account.' });
         }
 
+        const effectiveReceiverName = receiverUser?.full_name || passedRecipientName || null;
+
         const order = await razorpayService.createOrder({
             userId,
             amountInRupees: toDecimal(amount),
@@ -877,13 +864,14 @@ exports.createRazorpayTransferOrder = async (req, res) => {
             receiptPrefix: 'XFER',
             notes: {
                 recipient: classified.normalized,
+                recipientName: effectiveReceiverName || classified.normalized,
                 transferType: classified.transferType
             },
             metadata: {
                 recipient: classified.normalized,
                 transferType: classified.transferType,
                 receiverUserId: receiverUser?.id || null,
-                receiverName: receiverUser?.full_name || null,
+                receiverName: effectiveReceiverName,
                 note
             }
         });
@@ -943,6 +931,7 @@ exports.verifyRazorpayTransfer = async (req, res) => {
         const classified = classifyRecipientIdentifier(recipient);
         const normalizedRecipient = classified.valid ? classified.normalized : recipient;
         const transferType = meta.transferType || (classified.valid ? classified.transferType : 'Mobile Number Transfer');
+        const passedRecipientName = String(meta.receiverName || req.body?.recipientName || '').trim().slice(0, 120) || null;
         const note = String(meta.note || req.body?.note || '').trim().slice(0, 120);
         const amount = toDecimal(verified.order.amount);
 
@@ -966,8 +955,8 @@ exports.verifyRazorpayTransfer = async (req, res) => {
                     transferredAmount: amount,
                     fee: 0,
                     totalDebit: amount,
-                    recipient: meta.receiverName ? `${meta.receiverName} (${normalizedRecipient})` : normalizedRecipient,
-                    recipientName: meta.receiverName || null,
+                    recipient: passedRecipientName ? `${passedRecipientName} (${normalizedRecipient})` : normalizedRecipient,
+                    recipientName: passedRecipientName || null,
                     recipientIdentifier: normalizedRecipient,
                     transferType,
                     paymentSource: `Razorpay (${String(verified.order.payment_method_used || 'Gateway').toUpperCase()})`,
@@ -991,7 +980,8 @@ exports.verifyRazorpayTransfer = async (req, res) => {
         const methodUsed = String(verified.order.payment_method_used || 'razorpay').toUpperCase();
         const paymentSourceLabel = `Razorpay (${methodUsed})`;
         const refNum = verified.order.receipt || `RZP-${Date.now()}`;
-        const recipientLabel = receiverUser ? `${receiverUser.full_name} (${normalizedRecipient})` : normalizedRecipient;
+        const effectiveReceiverName = receiverUser?.full_name || passedRecipientName || null;
+        const recipientLabel = effectiveReceiverName ? `${effectiveReceiverName} (${normalizedRecipient})` : normalizedRecipient;
 
         const gatewayPaymentId = await razorpayService.recordGatewayPayment({
             connection,
@@ -1068,7 +1058,7 @@ exports.verifyRazorpayTransfer = async (req, res) => {
                 fee: 0,
                 totalDebit: amount,
                 recipient: recipientLabel,
-                recipientName: receiverUser?.full_name || meta.receiverName || null,
+                recipientName: effectiveReceiverName,
                 recipientIdentifier: normalizedRecipient,
                 transferType,
                 paymentSource: paymentSourceLabel,
@@ -1249,6 +1239,7 @@ exports.createRazorpayTransferOrder = async (req, res) => {
         }
 
         const rawRecipient = String(req.body?.recipient || '').trim();
+        const passedRecipientName = String(req.body?.recipientName || '').trim().slice(0, 120) || null;
         const amount = parseFloat(req.body?.amount);
         const note = String(req.body?.note || '').trim().slice(0, 120);
 
@@ -1268,6 +1259,8 @@ exports.createRazorpayTransferOrder = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Cannot transfer money to your own account.' });
         }
 
+        const effectiveReceiverName = receiverUser?.full_name || passedRecipientName || null;
+
         const order = await razorpayService.createOrder({
             userId,
             amountInRupees: toDecimal(amount),
@@ -1276,13 +1269,14 @@ exports.createRazorpayTransferOrder = async (req, res) => {
             receiptPrefix: 'XFER',
             notes: {
                 recipient: classified.normalized,
+                recipientName: effectiveReceiverName || classified.normalized,
                 transferType: classified.transferType
             },
             metadata: {
                 recipient: classified.normalized,
                 transferType: classified.transferType,
                 receiverUserId: receiverUser?.id || null,
-                receiverName: receiverUser?.full_name || null,
+                receiverName: effectiveReceiverName,
                 note
             }
         });
@@ -1342,6 +1336,7 @@ exports.verifyRazorpayTransfer = async (req, res) => {
         const classified = classifyRecipientIdentifier(recipient);
         const normalizedRecipient = classified.valid ? classified.normalized : recipient;
         const transferType = meta.transferType || (classified.valid ? classified.transferType : 'Mobile Number Transfer');
+        const passedRecipientName = String(meta.receiverName || req.body?.recipientName || '').trim().slice(0, 120) || null;
         const note = String(meta.note || req.body?.note || '').trim().slice(0, 120);
         const amount = toDecimal(verified.order.amount);
 
@@ -1365,8 +1360,8 @@ exports.verifyRazorpayTransfer = async (req, res) => {
                     transferredAmount: amount,
                     fee: 0,
                     totalDebit: amount,
-                    recipient: meta.receiverName ? `${meta.receiverName} (${normalizedRecipient})` : normalizedRecipient,
-                    recipientName: meta.receiverName || null,
+                    recipient: passedRecipientName ? `${passedRecipientName} (${normalizedRecipient})` : normalizedRecipient,
+                    recipientName: passedRecipientName || null,
                     recipientIdentifier: normalizedRecipient,
                     transferType,
                     paymentSource: `Razorpay (${String(verified.order.payment_method_used || 'Gateway').toUpperCase()})`,
@@ -1390,7 +1385,8 @@ exports.verifyRazorpayTransfer = async (req, res) => {
         const methodUsed = String(verified.order.payment_method_used || 'razorpay').toUpperCase();
         const paymentSourceLabel = `Razorpay (${methodUsed})`;
         const refNum = verified.order.receipt || `RZP-${Date.now()}`;
-        const recipientLabel = receiverUser ? `${receiverUser.full_name} (${normalizedRecipient})` : normalizedRecipient;
+        const effectiveReceiverName = receiverUser?.full_name || passedRecipientName || null;
+        const recipientLabel = effectiveReceiverName ? `${effectiveReceiverName} (${normalizedRecipient})` : normalizedRecipient;
 
         const gatewayPaymentId = await razorpayService.recordGatewayPayment({
             connection,
@@ -1467,7 +1463,7 @@ exports.verifyRazorpayTransfer = async (req, res) => {
                 fee: 0,
                 totalDebit: amount,
                 recipient: recipientLabel,
-                recipientName: receiverUser?.full_name || meta.receiverName || null,
+                recipientName: effectiveReceiverName,
                 recipientIdentifier: normalizedRecipient,
                 transferType,
                 paymentSource: paymentSourceLabel,
@@ -1605,6 +1601,7 @@ exports.createRazorpayTransferOrder = async (req, res) => {
         }
 
         const rawRecipient = String(req.body?.recipient || '').trim();
+        const passedRecipientName = String(req.body?.recipientName || '').trim().slice(0, 120) || null;
         const amount = parseFloat(req.body?.amount);
         const note = String(req.body?.note || '').trim().slice(0, 120);
 
@@ -1624,6 +1621,8 @@ exports.createRazorpayTransferOrder = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Cannot transfer money to your own account.' });
         }
 
+        const effectiveReceiverName = receiverUser?.full_name || passedRecipientName || null;
+
         const order = await razorpayService.createOrder({
             userId,
             amountInRupees: toDecimal(amount),
@@ -1632,13 +1631,14 @@ exports.createRazorpayTransferOrder = async (req, res) => {
             receiptPrefix: 'XFER',
             notes: {
                 recipient: classified.normalized,
+                recipientName: effectiveReceiverName || classified.normalized,
                 transferType: classified.transferType
             },
             metadata: {
                 recipient: classified.normalized,
                 transferType: classified.transferType,
                 receiverUserId: receiverUser?.id || null,
-                receiverName: receiverUser?.full_name || null,
+                receiverName: effectiveReceiverName,
                 note
             }
         });
@@ -1698,6 +1698,7 @@ exports.verifyRazorpayTransfer = async (req, res) => {
         const classified = classifyRecipientIdentifier(recipient);
         const normalizedRecipient = classified.valid ? classified.normalized : recipient;
         const transferType = meta.transferType || (classified.valid ? classified.transferType : 'Mobile Number Transfer');
+        const passedRecipientName = String(meta.receiverName || req.body?.recipientName || '').trim().slice(0, 120) || null;
         const note = String(meta.note || req.body?.note || '').trim().slice(0, 120);
         const amount = toDecimal(verified.order.amount);
 
@@ -1721,8 +1722,8 @@ exports.verifyRazorpayTransfer = async (req, res) => {
                     transferredAmount: amount,
                     fee: 0,
                     totalDebit: amount,
-                    recipient: meta.receiverName ? `${meta.receiverName} (${normalizedRecipient})` : normalizedRecipient,
-                    recipientName: meta.receiverName || null,
+                    recipient: passedRecipientName ? `${passedRecipientName} (${normalizedRecipient})` : normalizedRecipient,
+                    recipientName: passedRecipientName || null,
                     recipientIdentifier: normalizedRecipient,
                     transferType,
                     paymentSource: `Razorpay (${String(verified.order.payment_method_used || 'Gateway').toUpperCase()})`,
@@ -1746,7 +1747,8 @@ exports.verifyRazorpayTransfer = async (req, res) => {
         const methodUsed = String(verified.order.payment_method_used || 'razorpay').toUpperCase();
         const paymentSourceLabel = `Razorpay (${methodUsed})`;
         const refNum = verified.order.receipt || `RZP-${Date.now()}`;
-        const recipientLabel = receiverUser ? `${receiverUser.full_name} (${normalizedRecipient})` : normalizedRecipient;
+        const effectiveReceiverName = receiverUser?.full_name || passedRecipientName || null;
+        const recipientLabel = effectiveReceiverName ? `${effectiveReceiverName} (${normalizedRecipient})` : normalizedRecipient;
 
         const gatewayPaymentId = await razorpayService.recordGatewayPayment({
             connection,
@@ -1823,7 +1825,7 @@ exports.verifyRazorpayTransfer = async (req, res) => {
                 fee: 0,
                 totalDebit: amount,
                 recipient: recipientLabel,
-                recipientName: receiverUser?.full_name || meta.receiverName || null,
+                recipientName: effectiveReceiverName,
                 recipientIdentifier: normalizedRecipient,
                 transferType,
                 paymentSource: paymentSourceLabel,
@@ -1859,6 +1861,7 @@ exports.transferWallet = async (req, res) => {
         const userId = req.user?.userId;
         const amount = parseFloat(req.body.amount);
         const rawRecipient = String(req.body.recipient || '').trim();
+        const passedRecipientName = String(req.body.recipientName || '').trim().slice(0, 120) || null;
         const note = String(req.body.note || '').trim().slice(0, 120);
         const mpin = req.body.mpin;
         const idempotencyKey = req.body.idempotencyKey ? String(req.body.idempotencyKey).trim().slice(0, 80) : '';
@@ -1969,7 +1972,8 @@ exports.transferWallet = async (req, res) => {
 
         const refNum = `WLTTR-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
         const utrNumber = `WLT${Date.now().toString().slice(-9)}${Math.floor(10 + Math.random() * 90)}`;
-        const recipientLabel = receiverUser ? `${receiverUser.full_name} (${recipient})` : recipient;
+        const effectiveReceiverName = receiverUser?.full_name || passedRecipientName || null;
+        const recipientLabel = effectiveReceiverName ? `${effectiveReceiverName} (${recipient})` : recipient;
         const idempTag = idempotencyKey ? ` [${idempotencyKey}]` : '';
         const desc = `Wallet transfer to ${recipientLabel}${note ? ` - ${note}` : ''} (${refNum})${idempTag}`.slice(0, 255);
 
@@ -2048,7 +2052,7 @@ exports.transferWallet = async (req, res) => {
                 fee: 0,
                 totalDebit: amount,
                 recipient: recipientLabel,
-                recipientName: receiverUser?.full_name || null,
+                recipientName: effectiveReceiverName,
                 recipientIdentifier: recipient,
                 transferType: classified.transferType,
                 paymentSource: 'ApnaPay Wallet',
@@ -2081,6 +2085,7 @@ exports.createRazorpayTransferOrder = async (req, res) => {
         }
 
         const rawRecipient = String(req.body?.recipient || '').trim();
+        const passedRecipientName = String(req.body?.recipientName || '').trim().slice(0, 120) || null;
         const amount = parseFloat(req.body?.amount);
         const note = String(req.body?.note || '').trim().slice(0, 120);
 
@@ -2100,6 +2105,8 @@ exports.createRazorpayTransferOrder = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Cannot transfer money to your own account.' });
         }
 
+        const effectiveReceiverName = receiverUser?.full_name || passedRecipientName || null;
+
         const order = await razorpayService.createOrder({
             userId,
             amountInRupees: toDecimal(amount),
@@ -2108,13 +2115,14 @@ exports.createRazorpayTransferOrder = async (req, res) => {
             receiptPrefix: 'XFER',
             notes: {
                 recipient: classified.normalized,
+                recipientName: effectiveReceiverName || classified.normalized,
                 transferType: classified.transferType
             },
             metadata: {
                 recipient: classified.normalized,
                 transferType: classified.transferType,
                 receiverUserId: receiverUser?.id || null,
-                receiverName: receiverUser?.full_name || null,
+                receiverName: effectiveReceiverName,
                 note
             }
         });
@@ -2174,6 +2182,7 @@ exports.verifyRazorpayTransfer = async (req, res) => {
         const classified = classifyRecipientIdentifier(recipient);
         const normalizedRecipient = classified.valid ? classified.normalized : recipient;
         const transferType = meta.transferType || (classified.valid ? classified.transferType : 'Mobile Number Transfer');
+        const passedRecipientName = String(meta.receiverName || req.body?.recipientName || '').trim().slice(0, 120) || null;
         const note = String(meta.note || req.body?.note || '').trim().slice(0, 120);
         const amount = toDecimal(verified.order.amount);
 
@@ -2197,8 +2206,8 @@ exports.verifyRazorpayTransfer = async (req, res) => {
                     transferredAmount: amount,
                     fee: 0,
                     totalDebit: amount,
-                    recipient: meta.receiverName ? `${meta.receiverName} (${normalizedRecipient})` : normalizedRecipient,
-                    recipientName: meta.receiverName || null,
+                    recipient: passedRecipientName ? `${passedRecipientName} (${normalizedRecipient})` : normalizedRecipient,
+                    recipientName: passedRecipientName || null,
                     recipientIdentifier: normalizedRecipient,
                     transferType,
                     paymentSource: `Razorpay (${String(verified.order.payment_method_used || 'Gateway').toUpperCase()})`,
@@ -2222,7 +2231,8 @@ exports.verifyRazorpayTransfer = async (req, res) => {
         const methodUsed = String(verified.order.payment_method_used || 'razorpay').toUpperCase();
         const paymentSourceLabel = `Razorpay (${methodUsed})`;
         const refNum = verified.order.receipt || `RZP-${Date.now()}`;
-        const recipientLabel = receiverUser ? `${receiverUser.full_name} (${normalizedRecipient})` : normalizedRecipient;
+        const effectiveReceiverName = receiverUser?.full_name || passedRecipientName || null;
+        const recipientLabel = effectiveReceiverName ? `${effectiveReceiverName} (${normalizedRecipient})` : normalizedRecipient;
 
         const gatewayPaymentId = await razorpayService.recordGatewayPayment({
             connection,
@@ -2299,7 +2309,7 @@ exports.verifyRazorpayTransfer = async (req, res) => {
                 fee: 0,
                 totalDebit: amount,
                 recipient: recipientLabel,
-                recipientName: receiverUser?.full_name || meta.receiverName || null,
+                recipientName: effectiveReceiverName,
                 recipientIdentifier: normalizedRecipient,
                 transferType,
                 paymentSource: paymentSourceLabel,
@@ -2434,18 +2444,14 @@ exports.createRazorpayTopupOrder = async (req, res) => {
         );
         const prevBal = wallets.length > 0 ? parseFloat(wallets[0].available_balance) || 0 : 0;
 
-        const [kycRows] = await db.execute(
-            'SELECT verification_status FROM kyc_records WHERE user_id = ? ORDER BY created_at DESC LIMIT 1',
-            [userId]
-        );
-        const kycStatus = kycRows.length > 0 ? kycRows[0].verification_status : 'unverified';
-        const maxCap = kycStatus === 'verified' ? 200000 : 100000;
+        const kycEligibility = await getCentralKycEligibility(userId);
+        const maxCap = kycEligibility.isFullKyc ? 200000 : 100000;
 
         if (toDecimal(prevBal + amount) > maxCap) {
             const headroom = Math.max(0, maxCap - prevBal);
             return res.status(400).json({
                 success: false,
-                message: `Wallet capacity exceeded (${formatCurrency(maxCap)} max). You can add up to ${formatCurrency(headroom)}.`
+                message: `Wallet capacity exceeded (${formatCurrency(maxCap)} max). You can add up to ${formatCurrency(headroom)}.${kycEligibility.restrictionMessage ? ' ' + kycEligibility.restrictionMessage : ''}`
             });
         }
 
@@ -2646,6 +2652,7 @@ exports.createRazorpayTransferOrder = async (req, res) => {
         }
 
         const rawRecipient = String(req.body?.recipient || '').trim();
+        const passedRecipientName = String(req.body?.recipientName || '').trim().slice(0, 120) || null;
         const amount = parseFloat(req.body?.amount);
         const note = String(req.body?.note || '').trim().slice(0, 120);
 
@@ -2665,6 +2672,8 @@ exports.createRazorpayTransferOrder = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Cannot transfer money to your own account.' });
         }
 
+        const effectiveReceiverName = receiverUser?.full_name || passedRecipientName || null;
+
         const order = await razorpayService.createOrder({
             userId,
             amountInRupees: toDecimal(amount),
@@ -2673,13 +2682,14 @@ exports.createRazorpayTransferOrder = async (req, res) => {
             receiptPrefix: 'XFER',
             notes: {
                 recipient: classified.normalized,
+                recipientName: effectiveReceiverName || classified.normalized,
                 transferType: classified.transferType
             },
             metadata: {
                 recipient: classified.normalized,
                 transferType: classified.transferType,
                 receiverUserId: receiverUser?.id || null,
-                receiverName: receiverUser?.full_name || null,
+                receiverName: effectiveReceiverName,
                 note
             }
         });
@@ -2739,6 +2749,7 @@ exports.verifyRazorpayTransfer = async (req, res) => {
         const classified = classifyRecipientIdentifier(recipient);
         const normalizedRecipient = classified.valid ? classified.normalized : recipient;
         const transferType = meta.transferType || (classified.valid ? classified.transferType : 'Mobile Number Transfer');
+        const passedRecipientName = String(meta.receiverName || req.body?.recipientName || '').trim().slice(0, 120) || null;
         const note = String(meta.note || req.body?.note || '').trim().slice(0, 120);
         const amount = toDecimal(verified.order.amount);
 
@@ -2762,8 +2773,8 @@ exports.verifyRazorpayTransfer = async (req, res) => {
                     transferredAmount: amount,
                     fee: 0,
                     totalDebit: amount,
-                    recipient: meta.receiverName ? `${meta.receiverName} (${normalizedRecipient})` : normalizedRecipient,
-                    recipientName: meta.receiverName || null,
+                    recipient: passedRecipientName ? `${passedRecipientName} (${normalizedRecipient})` : normalizedRecipient,
+                    recipientName: passedRecipientName || null,
                     recipientIdentifier: normalizedRecipient,
                     transferType,
                     paymentSource: `Razorpay (${String(verified.order.payment_method_used || 'Gateway').toUpperCase()})`,
@@ -2787,7 +2798,8 @@ exports.verifyRazorpayTransfer = async (req, res) => {
         const methodUsed = String(verified.order.payment_method_used || 'razorpay').toUpperCase();
         const paymentSourceLabel = `Razorpay (${methodUsed})`;
         const refNum = verified.order.receipt || `RZP-${Date.now()}`;
-        const recipientLabel = receiverUser ? `${receiverUser.full_name} (${normalizedRecipient})` : normalizedRecipient;
+        const effectiveReceiverName = receiverUser?.full_name || passedRecipientName || null;
+        const recipientLabel = effectiveReceiverName ? `${effectiveReceiverName} (${normalizedRecipient})` : normalizedRecipient;
 
         const gatewayPaymentId = await razorpayService.recordGatewayPayment({
             connection,
@@ -2864,7 +2876,7 @@ exports.verifyRazorpayTransfer = async (req, res) => {
                 fee: 0,
                 totalDebit: amount,
                 recipient: recipientLabel,
-                recipientName: receiverUser?.full_name || meta.receiverName || null,
+                recipientName: effectiveReceiverName,
                 recipientIdentifier: normalizedRecipient,
                 transferType,
                 paymentSource: paymentSourceLabel,

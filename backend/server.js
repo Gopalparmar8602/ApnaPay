@@ -4,6 +4,7 @@ require('dotenv').config({ path: path.join(__dirname, '.env') });
 const app = require('./app');
 const db = require('./config/db');
 const { warmTransporter } = require('./services/emailService');
+const { startBullionScheduler } = require('./services/bullionMarketService');
 
 const PORT = process.env.PORT || 5000;
 
@@ -25,6 +26,10 @@ async function startServer() {
       warmTransporter().catch((err) => {
         console.warn('[SMTP Warning] Pre-warm connection failed:', err.message);
       });
+    }
+    // Start periodic Bullion (Gold/Silver) market synchronization
+    if (typeof startBullionScheduler === 'function') {
+      startBullionScheduler();
     }
   });
 }

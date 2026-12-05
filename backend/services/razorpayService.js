@@ -341,6 +341,139 @@ async function recordGatewayPayment({
   return res.insertId;
 }
 
+/**
+ * Create a live Razorpay UPI Payment Link / QR target via Razorpay REST API
+ * Returns { linkId, shortUrl, mode, keyId, amount, providerSource }
+ */
+async function createUpiQrPaymentLink({
+  userId,
+  ownerName = 'ApnaPay User',
+  contact = '',
+  email = '',
+  upiId = '',
+  amountInRupees = 1,
+  description = 'ApnaPay Live UPI QR Payment'
+}) {
+  await ensureRazorpaySchema();
+
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS razorpay_qr_links (
+      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+      user_id BIGINT UNSIGNED NOT NULL,
+      razorpay_link_id VARCHAR(100) NOT NULL UNIQUE,
+      short_url VARCHAR(255) NOT NULL,
+      upi_id VARCHAR(255) NULL,
+      owner_name VARCHAR(150) NOT NULL,
+      amount DECIMAL(12,2) NULL,
+      status VARCHAR(30) NOT NULL DEFAULT 'active',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_rzp_qr_user (user_id),
+      INDEX idx_rzp_qr_url (short_url)
+    )
+  `).catch(() => {});
+
+  const numericAmt = Number(amountInRupees);
+  const amountPaise = Number.isFinite(numericAmt) && numericAmt >= 1 ? Math.round(numericAmt * 100) : 100;
+
+  // 1. Try Razorpay native QR Codes API first (for open/dynamic Bharat QR if enabled on merchant)
+  let shortUrl = null;
+  let linkId = null;
+  let providerSource = 'razorpay_payment_link';
+
+  try {
+    const qrResp = await fetch(`${RAZORPAY_API_BASE}/payments/qr_codes`, {
+      method: 'POST',
+      headers: {
+        Authorization: getAuthHeader(),
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        type: 'upi_qr',
+        name: String(ownerName || 'ApnaPay User').slice(0, 80),
+        usage: 'multiple_use',
+        fixed_amount: Number.isFinite(numericAmt) && numericAmt >= 1,
+        ...(Number.isFinite(numericAmt) && numericAmt >= 1 ? { payment_amount: amountPaise } : {}),
+        description: String(description || 'ApnaPay UPI QR').slice(0, 200),
+        notes: {
+          userId: String(userId),
+          upiId: String(upiId || '').slice(0, 100)
+        }
+      })
+    });
+    const qrData = await qrResp.json().catch(() => ({}));
+    if (qrResp.ok && qrData.id && (qrData.image_url || qrData.short_url)) {
+      linkId = qrData.id;
+      shortUrl = qrData.short_url || qrData.image_url;
+      providerSource = 'razorpay_qr_codes';
+    }
+  } catch (_) {}
+
+  // 2. Fallback / standard Razorpay Live UPI Payment Link (works on all Razorpay Live accounts)
+  if (!shortUrl) {
+    const customerObj = {
+      name: String(ownerName || 'ApnaPay User').slice(0, 80)
+    };
+    const cleanPhone = String(contact || '').replace(/\D/g, '').slice(-10);
+    if (cleanPhone.length === 10) customerObj.contact = `+91${cleanPhone}`;
+    if (email && String(email).includes('@')) customerObj.email = String(email).trim();
+
+    const plResp = await fetch(`${RAZORPAY_API_BASE}/payment_links`, {
+      method: 'POST',
+      headers: {
+        Authorization: getAuthHeader(),
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        amount: amountPaise,
+        currency: 'INR',
+        description: `${String(ownerName || 'ApnaPay').slice(0, 50)} - ${String(description).slice(0, 120)}`,
+        upi_link: true,
+        customer: customerObj,
+        notify: { sms: false, email: false },
+        notes: {
+          userId: String(userId),
+          upiId: String(upiId || '').slice(0, 100),
+          ownerName: String(ownerName || '').slice(0, 80)
+        }
+      })
+    });
+
+    const plData = await plResp.json().catch(() => ({}));
+    if (!plResp.ok || !plData.id || !plData.short_url) {
+      const msg = plData?.error?.description || plData?.error?.reason || 'Unable to generate Razorpay Live QR link.';
+      const err = new Error(msg);
+      err.status = plResp.status >= 400 && plResp.status < 500 ? plResp.status : 502;
+      throw err;
+    }
+
+    linkId = plData.id;
+    shortUrl = plData.short_url;
+    providerSource = 'razorpay_upi_link';
+  }
+
+  await db.execute(
+    `INSERT INTO razorpay_qr_links (user_id, razorpay_link_id, short_url, upi_id, owner_name, amount, status)
+     VALUES (?, ?, ?, ?, ?, ?, 'active')`,
+    [
+      userId,
+      linkId,
+      shortUrl,
+      upiId || null,
+      String(ownerName || 'ApnaPay User').slice(0, 150),
+      Number((amountPaise / 100).toFixed(2))
+    ]
+  ).catch(() => {});
+
+  return {
+    linkId,
+    shortUrl,
+    keyId: getKeyId(),
+    mode: getMode(),
+    amount: Number((amountPaise / 100).toFixed(2)),
+    providerSource
+  };
+}
+
 module.exports = {
   ensureRazorpaySchema,
   isConfigured,
@@ -351,5 +484,6 @@ module.exports = {
   verifyWebhookSignature,
   fetchPaymentDetails,
   verifyAndLockOrder,
-  recordGatewayPayment
+  recordGatewayPayment,
+  createUpiQrPaymentLink
 };

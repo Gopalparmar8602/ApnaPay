@@ -1,5 +1,6 @@
 const db = require("../config/db");
 const { maskPhone } = require("../services/smsService");
+const { normalizeStatus, ensureUnifiedKycSchema } = require("../services/kycService");
 
 // ============================================================================
 // HELPER: Mask Sensitive Document Numbers (Aadhaar, PAN, Passport, Voter ID)
@@ -456,37 +457,38 @@ const memoryStore = {
 // ============================================================================
 exports.getKycStats = async (req, res) => {
   try {
+    await ensureUnifiedKycSchema();
     // Try Real MySQL first
     try {
       const [totalRows] = await db.execute("SELECT COUNT(*) AS total FROM kyc_records");
       const [pendingRows] = await db.execute("SELECT COUNT(*) AS count FROM kyc_records WHERE LOWER(verification_status) = 'pending'");
       const [verifiedRows] = await db.execute("SELECT COUNT(*) AS count FROM kyc_records WHERE LOWER(verification_status) IN ('verified', 'approved')");
       const [rejectedRows] = await db.execute("SELECT COUNT(*) AS count FROM kyc_records WHERE LOWER(verification_status) = 'rejected'");
+      const [failedRows] = await db.execute("SELECT COUNT(*) AS count FROM kyc_records WHERE LOWER(verification_status) = 'failed'");
       const [reviewRows] = await db.execute("SELECT COUNT(*) AS count FROM kyc_records WHERE LOWER(verification_status) IN ('under_review', 'resubmission_requested')");
 
       let unverifiedMobileCount = 0;
       try {
-        const [mobileRows] = await db.execute("SELECT COUNT(*) AS count FROM users WHERE mobile_verified = 0 OR mobile_verified IS NULL");
+        const [mobileRows] = await db.execute("SELECT COUNT(*) AS count FROM users WHERE phone_verified_at IS NULL");
         unverifiedMobileCount = Number(mobileRows[0]?.count || 0);
-      } catch (mErr) {
-        unverifiedMobileCount = 2;
+      } catch (_) {
+        unverifiedMobileCount = 0;
       }
 
       const total = Number(totalRows[0]?.total || 0);
-      if (total > 0) {
-        return res.status(200).json({
-          success: true,
-          message: "KYC dashboard statistics fetched from database",
-          data: {
-            total,
-            pending: Number(pendingRows[0]?.count || 0),
-            verified: Number(verifiedRows[0]?.count || 0),
-            rejected: Number(rejectedRows[0]?.count || 0),
-            under_review: Number(reviewRows[0]?.count || 0),
-            mobile_not_verified: unverifiedMobileCount
-          }
-        });
-      }
+      return res.status(200).json({
+        success: true,
+        message: "KYC dashboard statistics fetched from database",
+        data: {
+          total,
+          pending: Number(pendingRows[0]?.count || 0),
+          verified: Number(verifiedRows[0]?.count || 0),
+          rejected: Number(rejectedRows[0]?.count || 0),
+          failed: Number(failedRows[0]?.count || 0),
+          under_review: Number(reviewRows[0]?.count || 0),
+          mobile_not_verified: unverifiedMobileCount
+        }
+      });
     } catch (dbErr) {
       // Fall through to memory store if DB is unreachable in sandboxed run
     }
@@ -545,6 +547,7 @@ exports.getAllKycApplications = async (req, res) => {
     const limitNum = Math.max(1, Math.min(100, parseInt(limit, 10) || 10));
     const offset = (pageNum - 1) * limitNum;
 
+    await ensureUnifiedKycSchema();
     // Try Real MySQL first
     try {
       const whereConditions = ["1=1"];
@@ -552,8 +555,8 @@ exports.getAllKycApplications = async (req, res) => {
 
       if (search && search.trim() !== "") {
         const s = `%${search.trim()}%`;
-        whereConditions.push(`(u.full_name LIKE ? OR u.phone LIKE ? OR u.email LIKE ? OR CAST(k.id AS CHAR) LIKE ? OR CAST(k.user_id AS CHAR) LIKE ? OR k.provider_reference LIKE ?)`);
-        queryParams.push(s, s, s, s, s, s);
+        whereConditions.push(`(u.full_name LIKE ? OR u.phone LIKE ? OR u.email LIKE ? OR CAST(k.id AS CHAR) LIKE ? OR CAST(k.user_id AS CHAR) LIKE ? OR k.provider_reference LIKE ? OR k.application_ref_id LIKE ?)`);
+        queryParams.push(s, s, s, s, s, s, s);
       }
 
       if (status && status !== "all") {
@@ -562,6 +565,8 @@ exports.getAllKycApplications = async (req, res) => {
           whereConditions.push("LOWER(k.verification_status) IN ('verified', 'approved')");
         } else if (st === "under_review") {
           whereConditions.push("LOWER(k.verification_status) IN ('under_review', 'resubmission_requested')");
+        } else if (st === "failed") {
+          whereConditions.push("LOWER(k.verification_status) = 'failed'");
         } else {
           whereConditions.push("LOWER(k.verification_status) = ?");
           queryParams.push(st);
@@ -570,9 +575,9 @@ exports.getAllKycApplications = async (req, res) => {
 
       if (mobile_otp_status && mobile_otp_status !== "all") {
         if (mobile_otp_status.toLowerCase() === "verified") {
-          whereConditions.push("u.mobile_verified = 1");
+          whereConditions.push("u.phone_verified_at IS NOT NULL");
         } else if (mobile_otp_status.toLowerCase() === "not_verified") {
-          whereConditions.push("(u.mobile_verified = 0 OR u.mobile_verified IS NULL)");
+          whereConditions.push("u.phone_verified_at IS NULL");
         }
       }
 
@@ -602,74 +607,82 @@ exports.getAllKycApplications = async (req, res) => {
       `;
       const [countResult] = await db.execute(countSql, queryParams);
       const totalRecords = Number(countResult[0]?.total || 0);
+      const totalPages = Math.max(1, Math.ceil(totalRecords / limitNum));
 
-      if (totalRecords > 0) {
-        const totalPages = Math.ceil(totalRecords / limitNum) || 1;
-        const selectSql = `
-          SELECT 
-            k.id,
-            k.user_id,
-            k.verification_status,
-            k.provider_reference,
-            k.verified_at,
-            k.rejection_reason,
-            k.created_at,
-            u.full_name AS user_name,
-            u.email,
-            u.phone AS mobile,
-            COALESCE(u.mobile_verified, 0) AS mobile_verified,
-            u.status AS user_status,
-            'Full KYC' AS kyc_type,
-            COALESCE(
-              (SELECT kd.document_type FROM kyc_documents kd WHERE kd.kyc_record_id = k.id ORDER BY kd.id ASC LIMIT 1),
-              'Aadhaar Card'
-            ) AS document_type,
-            (SELECT COUNT(*) FROM kyc_documents kd WHERE kd.kyc_record_id = k.id) AS documents_count
-          FROM kyc_records k
-          JOIN users u ON k.user_id = u.id
-          WHERE ${whereClause}
-          ORDER BY k.id DESC
-          LIMIT ${limitNum} OFFSET ${offset}
-        `;
-        const [rows] = await db.execute(selectSql, queryParams);
+      const selectSql = `
+        SELECT 
+          k.id,
+          k.user_id,
+          k.application_ref_id,
+          k.verification_status,
+          k.pan_verification_status,
+          k.aadhaar_verification_status,
+          k.bank_verification_status,
+          k.completion_percentage,
+          k.provider_reference,
+          k.verified_at,
+          k.submission_date,
+          k.rejection_reason,
+          k.created_at,
+          u.full_name AS user_name,
+          u.email,
+          u.phone AS mobile,
+          IF(u.phone_verified_at IS NOT NULL, 1, 0) AS mobile_verified,
+          u.status AS user_status,
+          COALESCE(k.kyc_type, 'Full KYC') AS kyc_type,
+          COALESCE(
+            (SELECT kd.document_type FROM kyc_documents kd WHERE kd.kyc_record_id = k.id ORDER BY kd.id ASC LIMIT 1),
+            IF(k.pan_number IS NOT NULL, 'PAN + Aadhaar', 'KYC Application')
+          ) AS document_type,
+          (SELECT COUNT(*) FROM kyc_documents kd WHERE kd.kyc_record_id = k.id) AS documents_count
+        FROM kyc_records k
+        JOIN users u ON k.user_id = u.id
+        WHERE ${whereClause}
+        ORDER BY k.id DESC
+        LIMIT ${limitNum} OFFSET ${offset}
+      `;
+      const [rows] = totalRecords > 0 ? await db.execute(selectSql, queryParams) : [[]];
 
-        const formatted = rows.map((r) => {
-          let normalizedStatus = r.verification_status ? r.verification_status.toLowerCase() : "pending";
-          if (normalizedStatus === "approved") normalizedStatus = "verified";
-          const isMobVerified = Boolean(r.mobile_verified === 1 || r.mobile_verified === true);
+      const formatted = rows.map((r) => {
+        const normalizedStatus = normalizeStatus(r.verification_status || "pending");
+        const isMobVerified = Boolean(r.mobile_verified === 1 || r.mobile_verified === true);
 
-          return {
-            id: r.id,
-            user_id: r.user_id,
-            user_name: r.user_name || `User #${r.user_id}`,
-            mobile: r.mobile || "N/A",
-            mobile_verified: isMobVerified,
-            mobile_otp_status: isMobVerified ? "Verified" : "Not Verified",
-            email: r.email || "N/A",
-            user_status: r.user_status || "active",
-            kyc_type: r.kyc_type,
-            document_type: r.document_type,
-            masked_document_number: maskDocumentNumber(r.document_type, r.provider_reference),
-            submission_date: r.created_at,
-            verification_status: normalizedStatus,
-            verified_at: r.verified_at,
-            rejection_reason: r.rejection_reason,
-            documents_count: Number(r.documents_count || 0)
-          };
-        });
+        return {
+          id: r.id,
+          application_ref_id: r.application_ref_id || `APKYC-${r.id}`,
+          user_id: r.user_id,
+          user_name: r.user_name || `User #${r.user_id}`,
+          mobile: r.mobile || "N/A",
+          mobile_verified: isMobVerified,
+          mobile_otp_status: isMobVerified ? "Verified" : "Not Verified",
+          email: r.email || "N/A",
+          user_status: r.user_status || "active",
+          kyc_type: r.kyc_type,
+          document_type: r.document_type,
+          masked_document_number: maskDocumentNumber(r.document_type, r.provider_reference),
+          pan_verification_status: normalizeStatus(r.pan_verification_status),
+          aadhaar_verification_status: normalizeStatus(r.aadhaar_verification_status),
+          bank_verification_status: normalizeStatus(r.bank_verification_status),
+          completion_percentage: Number(r.completion_percentage || 0),
+          submission_date: r.submission_date || r.created_at,
+          verification_status: normalizedStatus,
+          verified_at: r.verified_at,
+          rejection_reason: r.rejection_reason,
+          documents_count: Number(r.documents_count || 0)
+        };
+      });
 
-        return res.status(200).json({
-          success: true,
-          message: "KYC applications fetched from database",
-          data: formatted,
-          pagination: {
-            page: pageNum,
-            limit: limitNum,
-            total: totalRecords,
-            totalPages
-          }
-        });
-      }
+      return res.status(200).json({
+        success: true,
+        message: "KYC applications fetched from database",
+        data: formatted,
+        pagination: {
+          page: pageNum,
+          limit: limitNum,
+          total: totalRecords,
+          totalPages
+        }
+      });
     } catch (dbErr) {
       // Fall through to memory store
     }
@@ -768,13 +781,20 @@ exports.getKycDetails = async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid KYC ID" });
     }
 
+    await ensureUnifiedKycSchema();
     // Try Real MySQL first
     try {
       const [kycRows] = await db.execute(`
         SELECT 
-          k.id, k.user_id, k.verification_status, k.provider_reference, k.verified_at, k.rejection_reason, k.remarks, k.created_at,
+          k.id, k.user_id, k.application_ref_id, k.kyc_type, k.verification_status,
+          k.pan_number, k.pan_name, k.pan_dob, k.pan_verification_status, k.pan_provider_ref, k.pan_provider_message, k.pan_verified_at,
+          k.aadhaar_number, k.aadhaar_verification_status, k.aadhaar_provider_ref, k.aadhaar_provider_message, k.aadhaar_verified_at,
+          k.personal_details_status, k.bank_account_holder, k.bank_name, k.bank_account_masked, k.bank_ifsc,
+          k.bank_verification_status, k.bank_provider_ref, k.bank_provider_message, k.bank_verified_at,
+          k.completion_percentage, k.provider_reference, k.verified_at, k.submission_date,
+          k.rejection_reason, k.remarks, k.created_at,
           u.full_name, u.email, u.phone, u.gender, u.status AS user_status, u.created_at AS user_created_at,
-          COALESCE(u.mobile_verified, 0) AS mobile_verified, u.mobile_verified_at,
+          IF(u.phone_verified_at IS NOT NULL, 1, 0) AS mobile_verified, u.phone_verified_at AS mobile_verified_at,
           up.date_of_birth, up.address, up.city, up.state, up.postal_code, up.profile_image_url
         FROM kyc_records k
         JOIN users u ON k.user_id = u.id
@@ -804,9 +824,7 @@ exports.getKycDetails = async (req, res) => {
           };
         });
 
-        let normalizedStatus = row.verification_status ? row.verification_status.toLowerCase() : "pending";
-        if (normalizedStatus === "approved") normalizedStatus = "verified";
-
+        const normalizedStatus = normalizeStatus(row.verification_status || "pending");
         const isMobileVerified = Boolean(row.mobile_verified === 1 || row.mobile_verified === true);
         const masked = maskPhone(row.phone);
 
@@ -816,18 +834,30 @@ exports.getKycDetails = async (req, res) => {
           data: {
             kyc: {
               id: row.id,
+              application_ref_id: row.application_ref_id || `APKYC-${row.id}`,
               user_id: row.user_id,
-              kyc_type: "Full KYC",
-              document_type: documents[0]?.label || "Aadhaar Card",
-              masked_document_number: maskDocumentNumber(documents[0]?.document_type || "Aadhaar", row.provider_reference),
-              submission_date: row.created_at,
+              kyc_type: row.kyc_type || "Full KYC",
+              document_type: documents[0]?.label || (row.pan_number ? "PAN & Aadhaar" : "KYC Application"),
+              masked_document_number: row.pan_number || maskDocumentNumber(documents[0]?.document_type || "Aadhaar", row.provider_reference),
+              submission_date: row.submission_date || row.created_at,
               verification_status: normalizedStatus,
               verified_at: row.verified_at,
               rejection_reason: row.rejection_reason,
               remarks: row.remarks || "No administrative remarks added.",
               provider_reference: row.provider_reference,
-              pan_verification_status: "Verified",
-              aadhaar_verification_status: "Verified via Authorized Gateway"
+              completion_percentage: Number(row.completion_percentage || 0),
+              pan_number: row.pan_number || null,
+              pan_verification_status: normalizeStatus(row.pan_verification_status),
+              pan_provider_message: row.pan_provider_message || null,
+              aadhaar_number: row.aadhaar_number || null,
+              aadhaar_verification_status: normalizeStatus(row.aadhaar_verification_status),
+              aadhaar_provider_message: row.aadhaar_provider_message || null,
+              personal_details_status: normalizeStatus(row.personal_details_status),
+              bank_name: row.bank_name || null,
+              bank_account_masked: row.bank_account_masked || null,
+              bank_ifsc: row.bank_ifsc || null,
+              bank_verification_status: normalizeStatus(row.bank_verification_status),
+              bank_provider_message: row.bank_provider_message || null
             },
             user: {
               id: row.user_id,
@@ -836,7 +866,7 @@ exports.getKycDetails = async (req, res) => {
               mobile: row.phone || "N/A",
               gender: row.gender || "Not Specified",
               user_status: row.user_status || "active",
-              registration_date: row.user_created_at || "2026-01-01T00:00:00.000Z",
+              registration_date: row.user_created_at || null,
               date_of_birth: row.date_of_birth ? String(row.date_of_birth).slice(0, 10) : "Not Provided",
               address: row.address || "Address not provided",
               city: row.city || "N/A",
@@ -847,7 +877,7 @@ exports.getKycDetails = async (req, res) => {
             mobile_verification: {
               status: isMobileVerified ? "Verified" : "Not Verified",
               is_verified: isMobileVerified,
-              verified_at: row.mobile_verified_at || (isMobileVerified ? row.created_at : null),
+              verified_at: row.mobile_verified_at || null,
               masked_mobile: masked.masked
             },
             documents,
@@ -855,8 +885,9 @@ exports.getKycDetails = async (req, res) => {
           }
         });
       }
+      return res.status(404).json({ success: false, message: `KYC application #${id} not found` });
     } catch (dbErr) {
-      // Fall through to memory store
+      // Fall through to memory store only if DB unreachable
     }
 
     // Memory Store lookup
@@ -957,27 +988,42 @@ exports.approveKyc = async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { remarks = "KYC verified and approved by compliance administrator" } = req.body;
-    const adminId = req.user?.id || 1;
+    const adminId = req.admin?.adminId || req.user?.userId || req.user?.id || null;
 
     if (!id || id <= 0) {
       return res.status(400).json({ success: false, message: "Valid KYC ID required" });
     }
 
+    await ensureUnifiedKycSchema();
     // Try DB first
     let dbUpdated = false;
     try {
-      const [kycRows] = await db.execute("SELECT id, user_id, verification_status FROM kyc_records WHERE id = ?", [id]);
+      const [kycRows] = await db.execute(
+        `SELECT id, user_id, verification_status, pan_verification_status, aadhaar_verification_status, bank_verification_status
+         FROM kyc_records WHERE id = ?`,
+        [id]
+      );
       if (kycRows.length > 0) {
         const kyc = kycRows[0];
-        const prevStatus = (kyc.verification_status || "").toLowerCase();
+        const prevStatus = normalizeStatus(kyc.verification_status || "");
 
-        if (prevStatus === "verified" || prevStatus === "approved") {
+        if (prevStatus === "verified") {
           return res.status(400).json({ success: false, message: "This KYC application is already verified." });
+        }
+
+        const panSt = normalizeStatus(kyc.pan_verification_status);
+        const aadhaarSt = normalizeStatus(kyc.aadhaar_verification_status);
+        const bankSt = normalizeStatus(kyc.bank_verification_status);
+        if (panSt !== "verified" || aadhaarSt !== "verified" || bankSt !== "verified") {
+          return res.status(400).json({
+            success: false,
+            message: `Cannot approve KYC #${id}: Third-party provider verification must succeed for PAN (${panSt}), Aadhaar (${aadhaarSt}), and Bank Account (${bankSt}) before approval.`
+          });
         }
 
         const conn = await db.getConnection();
         await conn.beginTransaction();
-        await conn.execute("UPDATE kyc_records SET verification_status = 'verified', verified_at = CURRENT_TIMESTAMP, remarks = ?, rejection_reason = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?", [remarks, id]);
+        await conn.execute("UPDATE kyc_records SET verification_status = 'verified', verified_at = CURRENT_TIMESTAMP, remarks = ?, rejection_reason = NULL, completion_percentage = 100, updated_at = CURRENT_TIMESTAMP WHERE id = ?", [remarks, id]);
         await conn.execute("UPDATE kyc_documents SET document_status = 'verified' WHERE kyc_record_id = ?", [id]);
         await conn.execute("INSERT INTO kyc_history (kyc_record_id, user_id, action, previous_status, new_status, remarks, admin_id) VALUES (?, ?, 'APPROVED', ?, 'verified', ?, ?)", [id, kyc.user_id, prevStatus, remarks, adminId]);
         await conn.commit();
@@ -989,9 +1035,18 @@ exports.approveKyc = async (req, res) => {
     // Update memory store
     const item = memoryStore.applications.find(a => a.id === id);
     if (item) {
-      if (item.verification_status === "verified" || item.verification_status === "approved") {
-        if (!dbUpdated) {
+      if (!dbUpdated) {
+        if (item.verification_status === "verified" || item.verification_status === "approved") {
           return res.status(400).json({ success: false, message: "This KYC application is already verified." });
+        }
+        const panSt = normalizeStatus(item.pan_verification_status);
+        const aadhaarSt = normalizeStatus(item.aadhaar_verification_status);
+        const bankSt = normalizeStatus(item.bank_verification_status);
+        if (panSt !== "verified" || aadhaarSt !== "verified" || bankSt !== "verified") {
+          return res.status(400).json({
+            success: false,
+            message: `Cannot approve KYC #${id}: Third-party checks must all be Verified first.`
+          });
         }
       }
       const prev = item.verification_status;
@@ -1035,7 +1090,7 @@ exports.rejectKyc = async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { reason, remarks } = req.body;
-    const adminId = req.user?.id || 1;
+    const adminId = req.admin?.adminId || req.user?.userId || req.user?.id || null;
 
     if (!id || id <= 0) {
       return res.status(400).json({ success: false, message: "Valid KYC ID required" });
@@ -1120,7 +1175,7 @@ exports.requestResubmission = async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { reason, remarks } = req.body;
-    const adminId = req.user?.id || 1;
+    const adminId = req.admin?.adminId || req.user?.userId || req.user?.id || null;
 
     if (!id || id <= 0) {
       return res.status(400).json({ success: false, message: "Valid KYC ID required" });
@@ -1216,7 +1271,7 @@ exports.addKycRemarks = async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { remarks } = req.body;
-    const adminId = req.user?.id || 1;
+    const adminId = req.admin?.adminId || req.user?.userId || req.user?.id || null;
 
     if (!id || id <= 0) {
       return res.status(400).json({ success: false, message: "Valid KYC ID required" });

@@ -5,6 +5,9 @@ const authMiddleware = require("../middleware/authMiddleware");
 const {
     createQR,
     getQR,
+    getMyQrCodes,
+    createRazorpayReceiveQr,
+    resolveScannedQr,
     createPaymentRequest,
     payPaymentRequest,
     getPaymentRequest,
@@ -12,8 +15,11 @@ const {
 } = require("../controllers/qrController");
 
 // ==========================================
-// 1. QR CODE CREATION & SCANNING
+// 1. QR CODE CREATION, MY QR & SCAN RESOLUTION
 // ==========================================
+router.get("/my-qr", authMiddleware, getMyQrCodes);
+router.post("/razorpay-qr", authMiddleware, createRazorpayReceiveQr);
+router.post("/resolve", authMiddleware, resolveScannedQr);
 router.post("/create", authMiddleware, createQR);
 router.get("/:publicId", getQR); // Public scanning
 

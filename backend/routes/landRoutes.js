@@ -32,6 +32,13 @@ router.get('/transactions', authMiddleware, landController.getTransactions);
 // 8. GET /api/land/valuations - Get land valuation history (Public / Filterable)
 router.get('/valuations', landController.getValuations);
 
+// 8b. GET /api/land/live-feed - Real-time Digital Land inventory, prices & Razorpay Live status
+router.get('/live-feed', landController.getLiveLandFeed);
+
+// 8c. Razorpay Live Checkout for Instant Digital Land Purchase
+router.post('/razorpay/create-order', authMiddleware, landController.createRazorpayLandOrder);
+router.post('/razorpay/verify', authMiddleware, landController.verifyRazorpayLandOrder);
+
 // ==========================================
 // ADMIN DIGITAL LAND MANAGEMENT ROUTES
 // (Protected with adminAuthMiddleware)

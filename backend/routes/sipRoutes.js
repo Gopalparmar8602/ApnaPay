@@ -20,6 +20,9 @@ const {
     getInvestmentOrderDetails,
     getInvestmentAccount,
     setupInvestmentAccount,
+    saveSipKycDetails,
+    sendSipKycOtp,
+    verifySipKycOtp,
     modifySIP,
     getWatchlist,
     toggleWatchlist,
@@ -32,6 +35,9 @@ const {
 // Investment Account (PAN / MF KYC)
 router.get("/investment-account", authMiddleware, getInvestmentAccount);
 router.post("/investment-account", authMiddleware, setupInvestmentAccount);
+router.post("/kyc/details", authMiddleware, saveSipKycDetails);
+router.post("/kyc/send-otp", authMiddleware, sendSipKycOtp);
+router.post("/kyc/verify-otp", authMiddleware, verifySipKycOtp);
 
 // Watchlist & Portfolio
 router.get("/watchlist", authMiddleware, getWatchlist);

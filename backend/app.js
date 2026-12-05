@@ -130,7 +130,7 @@ app.use(['/travel', '/api/travel', '/api/v1/travel'], travelRoutes);
 app.use(['/credit-card', '/api/credit-card', '/api/v1/credit-card'], creditCardServicesRoutes);
 app.use(['/virtual-account', '/api/virtual-account', '/api/v1/virtual-account'], virtualAccountRoutes);
 app.use(['/challan', '/api/challan', '/api/v1/challan'], challanRoutes);
-app.use(['/digigold', '/api/digigold', '/api/v1/digigold'], digigoldRoutes);
+app.use(['/digigold', '/api/digigold', '/api/v1/digigold', '/digital-gold', '/api/digital-gold', '/api/v1/digital-gold'], digigoldRoutes);
 app.use(['/verification', '/api/verification', '/api/v1/verification'], verificationRoutes);
 app.post(['/zuelpay/webhook', '/api/zuelpay/webhook', '/api/v1/zuelpay/webhook'], zuelpayWebhookController.handleUnifiedZuelpayWebhook);
 app.use(['/wealth', '/api/wealth', '/api/v1/wealth', '/partners', '/api/partners', '/api/v1/partners'], adminRoutes);

@@ -168,7 +168,7 @@ const CustomerMoneyTransferPage = () => {
     return () => clearInterval(t);
   }, [mpinLockSeconds]);
 
-  const resolveRecipient = useCallback(async (rawVal) => {
+  const resolveRecipient = useCallback(async (rawVal, fallbackName = null) => {
     const check = validateRecipientClient(rawVal);
     if (!check.valid) {
       setRecipientInfo(null);
@@ -178,8 +178,15 @@ const CustomerMoneyTransferPage = () => {
     try {
       const res = await walletService.lookupRecipient(check.normalized);
       if (res?.success && res.data) {
-        setRecipientInfo(res.data);
-        return { valid: true, data: res.data };
+        const merged = {
+          ...res.data,
+          recipientName: res.data.recipientName || fallbackName || null,
+          verifiedLabel: res.data.isRegisteredUser
+            ? res.data.verifiedLabel
+            : (fallbackName ? 'UPI QR Verified Payee' : res.data.verifiedLabel)
+        };
+        setRecipientInfo(merged);
+        return { valid: true, data: merged };
       }
     } catch (err) {
       const fallback = {
@@ -187,8 +194,8 @@ const CustomerMoneyTransferPage = () => {
         transferType: check.type,
         isRegisteredUser: false,
         selfTransfer: false,
-        recipientName: null,
-        verifiedLabel: 'Demo UPI / Mobile Recipient'
+        recipientName: fallbackName || null,
+        verifiedLabel: fallbackName ? 'UPI QR Verified Payee' : 'Demo UPI / Mobile Recipient'
       };
       setRecipientInfo(fallback);
       return { valid: true, data: fallback };
@@ -198,11 +205,13 @@ const CustomerMoneyTransferPage = () => {
     return { valid: true, data: null };
   }, []);
 
-  // Auto-populate when redirected from "To Mobile Number" modal
+  // Auto-populate when redirected from "Scan & Pay" / "To Mobile Number" modal
   useEffect(() => {
     if (prefillHandledRef.current) return;
     const statePayee = location.state?.payee;
     const stateAmount = location.state?.amount;
+    const statePayeeName = location.state?.payeeName || null;
+    const stateNote = location.state?.note || '';
     if (!statePayee && !stateAmount) return;
 
     prefillHandledRef.current = true;
@@ -210,12 +219,13 @@ const CustomerMoneyTransferPage = () => {
     const cleanedAmt = String(stateAmount || '500').trim();
     if (cleanedPayee) setRecipientInput(cleanedPayee);
     if (cleanedAmt) setAmountInput(cleanedAmt);
+    if (stateNote) setNoteInput(String(stateNote));
 
     if (cleanedPayee) {
       const check = validateRecipientClient(cleanedPayee);
       const parsedAmt = parseFloat(cleanedAmt);
       if (check.valid && parsedAmt >= 1) {
-        resolveRecipient(cleanedPayee).then((lookup) => {
+        resolveRecipient(cleanedPayee, statePayeeName).then((lookup) => {
           if (lookup?.data?.selfTransfer) {
             setFormError('Cannot transfer to your own mobile number or UPI ID.');
             setStep('form');
@@ -338,6 +348,7 @@ const CustomerMoneyTransferPage = () => {
     try {
       const res = await walletService.transfer({
         recipient: recCheck.normalized,
+        recipientName: recipientInfo?.recipientName || null,
         amount: amt,
         note: noteInput.trim(),
         mpin: pinToUse,
@@ -439,6 +450,7 @@ const CustomerMoneyTransferPage = () => {
     try {
       const orderRes = await razorpayService.createTransferOrder({
         recipient: recCheck.normalized,
+        recipientName: recipientInfo?.recipientName || null,
         amount: amt,
         note: noteInput.trim()
       });
@@ -466,6 +478,7 @@ const CustomerMoneyTransferPage = () => {
       const verifyRes = await razorpayService.verifyTransfer({
         ...rzpResp,
         recipient: recCheck.normalized,
+        recipientName: recipientInfo?.recipientName || null,
         note: noteInput.trim()
       });
       const payload = verifyRes?.data || {};

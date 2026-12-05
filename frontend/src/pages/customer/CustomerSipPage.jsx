@@ -22,7 +22,11 @@ import {
   RefreshCw,
   Award,
   Layers,
-  CreditCard
+  CreditCard,
+  AlertTriangle,
+  Lock,
+  UserCheck,
+  PieChart
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import api from '../../services/api';
@@ -36,7 +40,7 @@ const PLAN_TIERS = [
     id: 'Aggressive Growth',
     risk: 'Very High Risk',
     returns: '12% - 20%',
-    color: '#A855F7',
+    color: '#00D5FF',
     desc: 'Small & mid-cap equity funds focused on maximum long-term wealth creation.'
   },
   {
@@ -112,6 +116,125 @@ function calcSipFutureValue(monthlyAmount, years, annualRate = 0.12) {
   return P * ((Math.pow(1 + r, n) - 1) / r) * (1 + r);
 }
 
+const ANNUAL_INCOME_SLABS = [
+  'Less Than 1 Lakh',
+  '1 Lakh - 5 Lakhs',
+  '5 Lakhs - 10 Lakhs',
+  '10 Lakhs - 15 Lakhs',
+  '15 Lakhs - 25 Lakhs',
+  '25 Lakhs - 50 Lakhs',
+  '50 Lakhs - 1 Crore',
+  'More Than 1 Crore'
+];
+
+function buildFundDetailsData(fund, allFunds, range = '5Y') {
+  const r5 = Number(fund?.return_5y || 15.2);
+  const r3 = Number(fund?.return_3y || r5 * 0.92);
+  const rLaunch = Number(fund?.return_since_launch || r5 * 0.96);
+  const baseAnnual = range === '1Y' ? r3 * 0.88 : range === '3Y' ? r3 : range === 'MAX' ? rLaunch : r5;
+  const pointsCount = range === '1Y' ? 12 : range === '3Y' ? 12 : range === 'MAX' ? 14 : 10;
+  const yearsSpan = range === '1Y' ? 1 : range === '3Y' ? 3 : range === 'MAX' ? 7 : 5;
+  const catRate = Math.max(5.5, baseAnnual * 0.82);
+
+  const series = [];
+  for (let i = 0; i < pointsCount; i++) {
+    const t = i / (pointsCount - 1);
+    const wave = Math.sin(i * 1.45) * 0.032 * (t > 0 ? 1 : 0);
+    const fundVal = 100 * Math.pow(1 + baseAnnual / 100, t * yearsSpan) * (1 + wave);
+    const catVal = 100 * Math.pow(1 + catRate / 100, t * yearsSpan) * (1 + wave * 0.4);
+    series.push({
+      label: range === '1Y' ? `M${i + 1}` : `Y${(t * yearsSpan).toFixed(1)}`,
+      fund: Number(fundVal.toFixed(1)),
+      category: Number(catVal.toFixed(1))
+    });
+  }
+
+  const cat = String(fund?.category || 'Equity').toLowerCase();
+  const isDebt = cat.includes('debt') || cat.includes('liquid');
+  const isHybrid = cat.includes('hybrid') || cat.includes('multi');
+  const allocation = isDebt
+    ? { equity: 0, debt: 91.5, others: 8.5 }
+    : isHybrid
+      ? { equity: 64.2, debt: 24.8, others: 11.0 }
+      : { equity: 94.6, debt: 1.2, others: 4.2 };
+
+  const topHoldings = isDebt
+    ? [
+        { name: '7.18% GOI Sovereign Bond 2033', sector: 'G-Sec', weight: 18.4 },
+        { name: 'HDFC Bank Ltd. NCD', sector: 'AAA PSU/Bank', weight: 9.2 },
+        { name: 'NABARD 7.45% Bond', sector: 'PSU Debt', weight: 7.8 },
+        { name: 'Reliance Industries CP', sector: 'Corporate Debt', weight: 6.5 },
+        { name: 'TREPS / Cash Equivalents', sector: 'Money Market', weight: 8.5 }
+      ]
+    : [
+        { name: 'HDFC Bank Ltd.', sector: 'Financials', weight: 8.4 },
+        { name: 'ICICI Bank Ltd.', sector: 'Financials', weight: 7.2 },
+        { name: 'Infosys Ltd.', sector: 'Technology', weight: 6.1 },
+        { name: 'Larsen & Toubro Ltd.', sector: 'Industrials', weight: 5.3 },
+        { name: 'Reliance Industries Ltd.', sector: 'Energy', weight: 4.9 }
+      ];
+
+  const sectors = isDebt
+    ? [
+        { name: 'Sovereign / G-Sec', pct: 44.5 },
+        { name: 'AAA Financial PSU', pct: 31.2 },
+        { name: 'Corporate Bonds', pct: 15.8 },
+        { name: 'TREPS & Cash', pct: 8.5 }
+      ]
+    : [
+        { name: 'Financial Services', pct: 28.4 },
+        { name: 'Technology & Digital', pct: 16.2 },
+        { name: 'Industrials & Infra', pct: 14.8 },
+        { name: 'Healthcare & Pharma', pct: 11.6 },
+        { name: 'Consumer & Auto', pct: 15.2 },
+        { name: 'Others / Cash', pct: 13.8 }
+      ];
+
+  const mcap = isDebt
+    ? [
+        { name: 'Sovereign / AAA', pct: 86 },
+        { name: 'AA+ Rated', pct: 10 },
+        { name: 'Cash & Equivalents', pct: 4 }
+      ]
+    : cat.includes('small')
+      ? [
+          { name: 'Small Cap', pct: 68 },
+          { name: 'Mid Cap', pct: 24 },
+          { name: 'Large Cap / Cash', pct: 8 }
+        ]
+      : cat.includes('mid')
+        ? [
+            { name: 'Mid Cap', pct: 66 },
+            { name: 'Large Cap', pct: 21 },
+            { name: 'Small Cap / Cash', pct: 13 }
+          ]
+        : [
+            { name: 'Large Cap', pct: 64 },
+            { name: 'Mid Cap', pct: 22 },
+            { name: 'Small Cap / Cash', pct: 14 }
+          ];
+
+  const peers = (allFunds || [])
+    .filter((f) => f.id !== fund?.id && (f.category === fund?.category || f.plan_tier === fund?.plan_tier))
+    .slice(0, 3);
+
+  return {
+    series,
+    baseAnnual,
+    catRate,
+    allocation,
+    topHoldings,
+    sectors,
+    mcap,
+    peers,
+    crisp: {
+      consistency: r5 >= 16 ? 'Top Quartile (Consistency Score 4.5/5)' : 'Steady Performers (Score 4/5)',
+      relativeRisk: isDebt ? 'Lower Volatility vs Peers' : 'Moderate Volatility vs Category',
+      style: isDebt ? 'Accrual & High Credit Quality' : 'Growth at Reasonable Price (GARP)'
+    }
+  };
+}
+
 export default function CustomerSipPage() {
   const [searchParams] = useSearchParams();
   const { user } = useAuth();
@@ -147,33 +270,74 @@ export default function CustomerSipPage() {
   };
   const initialDraft = useMemo(() => loadDraft(), []);
 
-  // wizardStep: 'amount' | 'plan' | 'fund' | 'details' | 'pan' | 'pin' | 'success'
+  // wizardStep: 'amount' | 'plan' | 'fund' | 'details' | 'pan' | 'additional_details' | 'nominee' | 'otp' | 'confirm' | 'autopay' | 'processing' | 'result'
   const [wizardStep, setWizardStep] = useState('amount');
   const [sipAmount, setSipAmount] = useState(initialDraft.sipAmount || '100');
   const [sipFrequency, setSipFrequency] = useState(initialDraft.sipFrequency || 'monthly');
   const [selectedPlanTier, setSelectedPlanTier] = useState(initialDraft.selectedPlanTier || 'Aggressive Growth');
   const [selectedFund, setSelectedFund] = useState(null);
   const [sipDay, setSipDay] = useState(initialDraft.sipDay || 10);
+  const [sipStartDate, setSipStartDate] = useState(() => {
+    const d = new Date();
+    d.setUTCDate(Math.min(28, Number(initialDraft.sipDay) || 10));
+    if (d < new Date()) d.setUTCMonth(d.getUTCMonth() + 1);
+    return d.toISOString().slice(0, 10);
+  });
+  const [sipDurationMonths, setSipDurationMonths] = useState(12);
   const [showDayModal, setShowDayModal] = useState(false);
   const loadInFlightRef = useRef(false);
 
-  // PAN & Full KYC Onboarding state
+  // Fund Details interactive state (Step 4)
+  const [fundChartRange, setFundChartRange] = useState('5Y');
+  const [fundDetailTab, setFundDetailTab] = useState('holdings');
+  const [calcMode, setCalcMode] = useState('sip');
+  const [calcAmount, setCalcAmount] = useState(1000);
+  const [calcYears, setCalcYears] = useState(3);
+
+  // PAN & Full KYC Onboarding state (Steps 6-9)
   const [panInput, setPanInput] = useState('');
+  const [showPanConfirmModal, setShowPanConfirmModal] = useState(false);
   const [investorName, setInvestorName] = useState('');
+  const [applicantType, setApplicantType] = useState('Self');
+  const [kycEmail, setKycEmail] = useState('');
   const [investorDob, setInvestorDob] = useState('');
+  const [kycGender, setKycGender] = useState('Male');
+  const [fatherName, setFatherName] = useState('');
+  const [annualIncome, setAnnualIncome] = useState('1 Lakh - 5 Lakhs');
+  const [maritalStatus, setMaritalStatus] = useState('UNMARRIED');
   const [investorAddress, setInvestorAddress] = useState('');
-  const [nomineeName, setNomineeName] = useState('');
-  const [nomineeRelation, setNomineeRelation] = useState('Spouse');
+  const [pepDeclared, setPepDeclared] = useState(true);
   const [fatcaDeclared, setFatcaDeclared] = useState(true);
+  const [mobileDeclared, setMobileDeclared] = useState(true);
   const [panConsent, setPanConsent] = useState(true);
   const [panError, setPanError] = useState('');
+  const [detailsError, setDetailsError] = useState('');
+
+  // Nominee Step 8 state
+  const [nomineeMode, setNomineeMode] = useState('later');
+  const [nomineesList, setNomineesList] = useState([
+    { name: '', relation: 'Mother', age_group: 'over_18', guardian_name: '', percentage: 100 }
+  ]);
+  const [nomineeName, setNomineeName] = useState('');
+  const [nomineeRelation, setNomineeRelation] = useState('Spouse');
+  const [nomineeError, setNomineeError] = useState('');
+
+  // Security OTP Step 9 state
+  const [otpCode, setOtpCode] = useState('');
+  const [otpError, setOtpError] = useState('');
+  const [otpMaskedPhone, setOtpMaskedPhone] = useState('');
+  const [demoOtpNotice, setDemoOtpNotice] = useState('');
+  const [otpCooldown, setOtpCooldown] = useState(0);
+  const [showKycSubmittedModal, setShowKycSubmittedModal] = useState(false);
 
   // Modify SIP modal state
   const [modifyModalSip, setModifyModalSip] = useState(null);
   const [modifyAmount, setModifyAmount] = useState('');
 
-  // Payment & PIN state
-  const [paymentSource, setPaymentSource] = useState('wallet');
+  // Demo AutoPay & Payment state (Steps 10-12)
+  const [paymentSource, setPaymentSource] = useState('demo_autopay');
+  const [demoAutoPayChannel, setDemoAutoPayChannel] = useState('upi_autopay');
+  const [demoOutcome, setDemoOutcome] = useState('success');
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -271,6 +435,42 @@ export default function CustomerSipPage() {
   useEffect(() => {
     loadAllData();
   }, []);
+
+  // Countdown timer for Step 9 OTP Resend Cooldown
+  useEffect(() => {
+    if (otpCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setOtpCooldown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [otpCooldown]);
+
+  // Pre-fill stored KYC fields when investmentAccount or user profile loads
+  useEffect(() => {
+    if (user?.email && !kycEmail) setKycEmail(user.email);
+    if (user?.fullName && !investorName) setInvestorName(user.fullName);
+    if (!investmentAccount) return;
+    if (investmentAccount.pan_number && !panInput) setPanInput(investmentAccount.pan_number);
+    if (investmentAccount.investor_name) setInvestorName(investmentAccount.investor_name);
+    if (investmentAccount.applicant_type) setApplicantType(investmentAccount.applicant_type);
+    if (investmentAccount.email) setKycEmail(investmentAccount.email);
+    if (investmentAccount.dob) setInvestorDob(String(investmentAccount.dob).slice(0, 10));
+    if (investmentAccount.gender) setKycGender(investmentAccount.gender);
+    if (investmentAccount.father_name) setFatherName(investmentAccount.father_name);
+    if (investmentAccount.annual_income) setAnnualIncome(investmentAccount.annual_income);
+    if (investmentAccount.marital_status) setMaritalStatus(investmentAccount.marital_status);
+    if (investmentAccount.nominee_mode) setNomineeMode(investmentAccount.nominee_mode);
+    if (investmentAccount.nominees_json) {
+      try {
+        const parsed = typeof investmentAccount.nominees_json === 'string'
+          ? JSON.parse(investmentAccount.nominees_json)
+          : investmentAccount.nominees_json;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setNomineesList(parsed);
+        }
+      } catch (_) { }
+    }
+  }, [investmentAccount, user]);
 
   // Filtered funds for Hub / All Funds
   const filteredFunds = useMemo(() => {
@@ -376,10 +576,15 @@ export default function CustomerSipPage() {
       target.setUTCMonth(target.getUTCMonth() + 1);
     }
     setSipStartDate(target.toISOString().slice(0, 10));
-    setWizardStep('details');
+    const isFullKycReady =
+      String(investmentAccount?.kyc_status || '').toUpperCase() === 'VERIFIED' &&
+      Boolean(investmentAccount?.otp_verified) &&
+      Boolean(investmentAccount?.pan_number);
+    setWizardStep(isFullKycReady ? 'confirm' : 'pan');
   };
 
-  const handleSavePan = async (e) => {
+  // Video Step 6: Validate PAN & open "Proceed As <PAN>" Confirmation Modal
+  const handleSavePan = (e) => {
     e.preventDefault();
     setPanError('');
     const cleaned = panInput.trim().toUpperCase();
@@ -387,24 +592,27 @@ export default function CustomerSipPage() {
       setPanError('Please enter a valid 10-character PAN (e.g., ABCDE1234F).');
       return;
     }
-    if (!panConsent || !fatcaDeclared) {
-      setPanError('Please accept FATCA/CRS & SEBI KYC declarations to proceed.');
+    if (!panConsent) {
+      setPanError('Please accept the KYC authorization declaration to continue.');
       return;
     }
+    setShowPanConfirmModal(true);
+  };
+
+  const handleConfirmPanProceed = async () => {
+    const cleaned = panInput.trim().toUpperCase();
+    setShowPanConfirmModal(false);
     setSubmitting(true);
+    setPanError('');
     try {
       const res = await api.post('/sip/investment-account', {
         pan_number: cleaned,
-        investor_name: investorName.trim() || undefined,
-        dob: investorDob || undefined,
-        address: investorAddress.trim() || undefined,
-        nominee_name: nomineeName.trim() || undefined,
-        nominee_relation: nomineeRelation || undefined,
+        investor_name: investorName.trim() || user?.fullName || undefined,
         fatca_declared: fatcaDeclared,
         consent_accepted: panConsent
       });
-      setInvestmentAccount(res.data?.data || { pan_number: cleaned, kyc_status: 'VERIFIED' });
-      setWizardStep('pin');
+      setInvestmentAccount((prev) => ({ ...(prev || {}), ...(res.data?.data || {}), pan_number: cleaned }));
+      setWizardStep('additional_details');
     } catch (err) {
       setPanError(err?.response?.data?.message || 'Unable to verify PAN. Please check and retry.');
     } finally {
@@ -412,17 +620,158 @@ export default function CustomerSipPage() {
     }
   };
 
-  const handleExecuteSip = async (e) => {
+  // Video Step 7: Additional Personal Details validation + save
+  const handleSaveAdditionalDetails = async (e) => {
     e.preventDefault();
+    setDetailsError('');
+    if (investorName.trim().length < 2) {
+      setDetailsError('Please enter your full name exactly as on PAN Card.');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(kycEmail.trim())) {
+      setDetailsError('Please enter a valid email address.');
+      return;
+    }
+    if (!investorDob) {
+      setDetailsError('Please select your Date of Birth.');
+      return;
+    }
+    const dobAge = (Date.now() - new Date(investorDob).getTime()) / (365.25 * 24 * 60 * 60 * 1000);
+    if (!Number.isFinite(dobAge) || dobAge < 18 || dobAge > 110) {
+      setDetailsError('Investor must be at least 18 years old.');
+      return;
+    }
+    if (fatherName.trim().length < 2) {
+      setDetailsError("Please enter your Father's full name.");
+      return;
+    }
+    if (!pepDeclared || !fatcaDeclared || !mobileDeclared) {
+      setDetailsError('Please accept all three KYC & tax residency declarations.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await api.post('/sip/kyc/details', {
+        investor_name: investorName.trim(),
+        applicant_type: applicantType,
+        email: kycEmail.trim(),
+        dob: investorDob,
+        gender: kycGender,
+        father_name: fatherName.trim(),
+        annual_income: annualIncome,
+        marital_status: maritalStatus,
+        pep_declared: pepDeclared,
+        indian_resident_declared: fatcaDeclared,
+        mobile_declared: mobileDeclared
+      });
+      if (res.data?.data) setInvestmentAccount(res.data.data);
+      setWizardStep('nominee');
+    } catch (err) {
+      setDetailsError(err?.response?.data?.message || 'Unable to save personal details.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Video Step 8 & trigger Step 9 OTP
+  const handleSendKycOtp = async () => {
+    setOtpError('');
+    try {
+      const res = await api.post('/sip/kyc/send-otp');
+      const d = res.data?.data || {};
+      setOtpMaskedPhone(d.maskedPhone || 'registered mobile');
+      setDemoOtpNotice(d.demoOtpNotice || '');
+      setOtpCooldown(Number(d.cooldownSeconds || 30));
+    } catch (err) {
+      if (err?.response?.data?.retryAfterSeconds) {
+        setOtpCooldown(Number(err.response.data.retryAfterSeconds));
+      }
+      setOtpError(err?.response?.data?.message || 'Unable to send verification OTP.');
+    }
+  };
+
+  const handleSaveNominees = async (chosenMode) => {
+    setNomineeError('');
+    const mode = chosenMode || nomineeMode;
+    if (mode === 'now') {
+      let sumPct = 0;
+      for (let i = 0; i < nomineesList.length; i++) {
+        const nom = nomineesList[i];
+        if (!nom.name || nom.name.trim().length < 2) {
+          setNomineeError(`Please enter full name for Nominee #${i + 1}.`);
+          return;
+        }
+        if (nom.age_group === 'under_18' && (!nom.guardian_name || nom.guardian_name.trim().length < 2)) {
+          setNomineeError(`Guardian name is required for minor Nominee #${i + 1}.`);
+          return;
+        }
+        const p = Number(nom.percentage);
+        if (!Number.isFinite(p) || p <= 0 || p > 100) {
+          setNomineeError(`Enter valid share % (1–100) for Nominee #${i + 1}.`);
+          return;
+        }
+        sumPct += p;
+      }
+      if (Math.round(sumPct) !== 100) {
+        setNomineeError(`Nominee shares must add up to 100% (currently ${sumPct}%).`);
+        return;
+      }
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await api.post('/sip/kyc/details', {
+        nominee_mode: mode,
+        nominees: mode === 'now' ? nomineesList : []
+      });
+      if (res.data?.data) setInvestmentAccount(res.data.data);
+      setNomineeMode(mode);
+      setOtpCode('');
+      setOtpError('');
+      setWizardStep('otp');
+      await handleSendKycOtp();
+    } catch (err) {
+      setNomineeError(err?.response?.data?.message || 'Unable to save nominee details.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Video Step 9: Verify OTP & show KYC Submitted dialog
+  const handleVerifyKycOtp = async (e) => {
+    e.preventDefault();
+    setOtpError('');
+    if (!/^\d{5,6}$/.test(otpCode.trim())) {
+      setOtpError('Please enter the 6-digit security verification OTP.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await api.post('/sip/kyc/verify-otp', { otp: otpCode.trim() });
+      if (res.data?.success) {
+        setInvestmentAccount((prev) => ({
+          ...(prev || {}),
+          otp_verified: 1,
+          kyc_status: 'VERIFIED'
+        }));
+        setShowKycSubmittedModal(true);
+      }
+    } catch (err) {
+      setOtpError(err?.response?.data?.message || 'Invalid or expired OTP.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Video Steps 11 & 12: Execute Demo AutoPay SIP Setup (NO real debit)
+  const handleExecuteSip = async (e) => {
+    e?.preventDefault?.();
     if (submitting) return;
     setPinError('');
 
     if (!activeFund || !activeFund.id) {
       setPinError('No mutual fund scheme selected. Please go back and select a scheme.');
-      return;
-    }
-    if (paymentSource !== 'razorpay' && !/^\d{4}$|^\d{6}$/.test(pinInput)) {
-      setPinError('Please enter your 4-digit or 6-digit UPI / Security PIN.');
       return;
     }
     const amt = Number(sipAmount);
@@ -433,83 +782,67 @@ export default function CustomerSipPage() {
     }
 
     setSubmitting(true);
+    setWizardStep('processing');
     try {
-      let razorpayPayload = {};
-      if (paymentSource === 'razorpay') {
-        const orderRes = await razorpayService.createSipOrder({
-          product_id: activeFund.id,
-          amount: amt
-        });
-        const orderData = orderRes?.data;
-        if (!orderData?.orderId || !orderData?.keyId) {
-          throw new Error(orderRes?.message || 'Unable to initiate Razorpay payment order.');
-        }
-
-        razorpayPayload = await openRazorpayCheckout({
-          keyId: orderData.keyId,
-          orderId: orderData.orderId,
-          amountPaise: orderData.amountPaise,
-          currency: orderData.currency || 'INR',
-          name: 'ApnaPay SIP & Wealth',
-          description: `${activeFund.product_name} (${sipFrequency === 'lumpsum' ? 'One-Time' : 'SIP Installment'})`,
-          prefill: {
-            name: user?.fullName || user?.full_name || '',
-            email: user?.email || '',
-            contact: user?.phone || ''
-          },
-          notes: { purpose: 'sip', product_id: String(activeFund.id) }
-        });
-      } else if (paymentSource.startsWith('bank:')) {
-        // Verify bank UPI PIN if a linked bank account is selected
-        const bankId = Number(paymentSource.split(':')[1]);
-        const bankObj = bankAccounts.find((b) => b.id === bankId);
-        await bankAccountService.checkBalance(bankId, pinInput, bankObj ? !bankObj.hasUpiPin : false);
-      }
-
       const isLumpsum = sipFrequency === 'lumpsum';
+      const idemKey = `DEMO-${activeFund.id}-${amt}-${sipStartDate}-${Date.now()}`;
+
+      // Smooth connecting transition matching reference video
+      await new Promise((r) => setTimeout(r, 950));
+
       const res = isLumpsum
         ? await api.post('/sip/investments/one-time', {
-          product_id: activeFund.id,
-          amount: amt,
-          payment_source: paymentSource,
-          idempotency_key: `LMP-${activeFund.id}-${amt}-${Date.now()}`,
-          ...(paymentSource === 'wallet' ? { mpin: pinInput } : {}),
-          ...razorpayPayload
-        })
+            product_id: activeFund.id,
+            amount: amt,
+            payment_source: 'demo_autopay',
+            is_demo: true,
+            demo_outcome: demoOutcome,
+            idempotency_key: idemKey
+          })
         : await api.post('/sip/create', {
-          product_id: activeFund.id,
-          installment_amount: amt,
-          frequency: sipFrequency,
-          start_date: sipStartDate,
-          debit_day: sipDay,
-          total_installments: sipDurationMonths,
-          payment_source: paymentSource,
-          ...(paymentSource === 'wallet' ? { mpin: pinInput } : {}),
-          ...razorpayPayload
-        });
+            product_id: activeFund.id,
+            installment_amount: amt,
+            frequency: sipFrequency,
+            start_date: sipStartDate,
+            debit_day: sipDay,
+            total_installments: sipDurationMonths,
+            payment_source: 'demo_autopay',
+            demo_channel: demoAutoPayChannel,
+            is_demo: true,
+            demo_outcome: demoOutcome,
+            idempotency_key: idemKey
+          });
 
+      const d = res.data?.data || {};
       setSipReceipt({
-        ...(res.data?.data || {}),
-        installment_amount: res.data?.data?.installment_amount || amt,
+        ...d,
+        installment_amount: d.installment_amount || amt,
         frequency: isLumpsum ? 'One-Time (Lumpsum)' : sipFrequency,
-        start_date: res.data?.data?.start_date || sipStartDate,
-        next_due_date: res.data?.data?.next_due_date || 'N/A (Lumpsum)',
+        start_date: d.start_date || sipStartDate,
+        next_due_date: d.next_due_date || sipStartDate,
         product_name: activeFund.product_name,
         provider_name: activeFund.provider_name,
         plan_tier: selectedPlanTier,
         sip_day: sipDay,
         duration_months: sipDurationMonths,
-        payment_source: paymentSource,
-        transaction_reference: res.data?.data?.order_reference || res.data?.data?.transaction_reference,
+        payment_source: `Demo ${demoAutoPayChannel === 'bank_mandate' ? 'Bank AutoPay' : 'UPI AutoPay'}`,
+        order_reference: d.order_reference || d.transaction_reference,
+        transaction_reference: d.transaction_reference || d.order_reference,
+        autopay_mandate_ref: d.autopay_mandate_ref,
+        autopay_status: d.autopay_status || (demoOutcome === 'pending' ? 'pending_approval' : demoOutcome),
+        status: d.status || (demoOutcome === 'pending' ? 'pending' : demoOutcome === 'failed' ? 'failed' : 'active'),
+        demo_outcome: demoOutcome,
+        is_demo: true,
         created_at: new Date().toLocaleString('en-IN')
       });
       setPinInput('');
       try { sessionStorage.removeItem('apnapay_sip_draft'); } catch (_) { }
-      setWizardStep('success');
+      setWizardStep('result');
       loadAllData();
     } catch (err) {
-      const msg = err?.response?.data?.message || 'SIP authorization failed. Please try again.';
+      const msg = err?.response?.data?.message || 'Demo SIP setup failed. Please try again.';
       setPinError(msg);
+      setWizardStep('autopay');
     } finally {
       setSubmitting(false);
     }
@@ -606,8 +939,8 @@ export default function CustomerSipPage() {
           alignItems: 'center',
           justifyContent: 'space-between',
           gap: '12px',
-          background: 'rgba(17, 28, 51, 0.85)',
-          border: '1px solid rgba(255,255,255,0.08)',
+          background: '#0B1B32',
+          border: '1px solid #17385D',
           borderRadius: '16px',
           padding: '14px 18px'
         }}
@@ -639,11 +972,12 @@ export default function CustomerSipPage() {
                   gap: '7px',
                   padding: '9px 14px',
                   borderRadius: '10px',
-                  border: active ? '1px solid rgba(0, 153, 255, 0.5)' : '1px solid rgba(255,255,255,0.06)',
-                  background: active ? 'linear-gradient(135deg, rgba(0,153,255,0.2), rgba(168,85,247,0.18))' : 'rgba(11,18,34,0.6)',
-                  color: active ? '#FFFFFF' : '#94A3B8',
+                  border: active ? '1px solid rgba(0, 213, 255, 0.55)' : '1px solid #17385D',
+                  background: active ? 'linear-gradient(135deg, #087BFF 0%, #00A8FF 100%)' : '#071426',
+                  color: active ? '#FFFFFF' : '#A9BDD7',
                   fontSize: '13px',
-                  fontWeight: 600,
+                  fontWeight: active ? 700 : 600,
+                  boxShadow: active ? '0 4px 14px rgba(0, 168, 255, 0.25)' : 'none',
                   cursor: 'pointer'
                 }}
               >
@@ -660,8 +994,8 @@ export default function CustomerSipPage() {
             display: 'flex',
             alignItems: 'center',
             gap: '8px',
-            background: '#0B1222',
-            border: '1px solid rgba(255,255,255,0.1)',
+            background: '#071426',
+            border: '1px solid #17385D',
             borderRadius: '10px',
             padding: '0 12px',
             height: '38px',
@@ -702,13 +1036,13 @@ export default function CustomerSipPage() {
       {/* ==================== VIEW 1: MUTUAL FUNDS HUB ==================== */}
       {view === 'hub' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '22px' }}>
-          {/* Hero Banner: Start a SIP */}
+          {/* Hero Banner: Start a SIP (ApnaPay Wallet & Ledger Electric-Blue Theme) */}
           <div
             onClick={() => openStartSipWizard()}
             style={{
-              background: 'linear-gradient(135deg, rgba(88, 28, 135, 0.55) 0%, rgba(17, 28, 51, 0.95) 65%, rgba(0, 153, 255, 0.25) 100%)',
-              border: '1px solid rgba(168, 85, 247, 0.35)',
-              borderRadius: '18px',
+              background: 'linear-gradient(135deg, #071E3D 0%, #0B1B32 100%)',
+              border: '1px solid rgba(0, 213, 255, 0.28)',
+              borderRadius: '16px',
               padding: '22px 24px',
               display: 'flex',
               flexWrap: 'wrap',
@@ -724,7 +1058,8 @@ export default function CustomerSipPage() {
                   width: '52px',
                   height: '52px',
                   borderRadius: '14px',
-                  background: 'linear-gradient(135deg, #A855F7, #0099FF)',
+                  background: 'linear-gradient(135deg, #087BFF 0%, #00A8FF 100%)',
+                  boxShadow: '0 6px 18px rgba(0, 140, 255, 0.32)',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
@@ -736,22 +1071,22 @@ export default function CustomerSipPage() {
               </div>
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 700, color: '#FFFFFF' }}>Start a SIP</h2>
+                  <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 800, color: '#FFFFFF' }}>Start a SIP</h2>
                   <span
                     style={{
                       fontSize: '10px',
-                      fontWeight: 700,
-                      padding: '3px 8px',
+                      fontWeight: 800,
+                      padding: '3px 9px',
                       borderRadius: '999px',
-                      background: 'rgba(168, 85, 247, 0.22)',
-                      color: '#E9D5FF',
-                      border: '1px solid rgba(168, 85, 247, 0.4)'
+                      background: 'rgba(0, 213, 255, 0.14)',
+                      color: '#00D5FF',
+                      border: '1px solid rgba(0, 213, 255, 0.35)'
                     }}
                   >
                     CRISP TOP PICKS
                   </span>
                 </div>
-                <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#CBD5E1' }}>
+                <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#A9BDD7' }}>
                   Grow your money with SIP now • Start with as little as ₹100/mo or ₹10/day
                 </p>
               </div>
@@ -761,12 +1096,13 @@ export default function CustomerSipPage() {
                 display: 'flex',
                 alignItems: 'center',
                 gap: '8px',
-                background: '#A855F7',
+                background: 'linear-gradient(135deg, #087BFF 0%, #00A8FF 100%)',
+                boxShadow: '0 4px 16px rgba(0, 168, 255, 0.28)',
                 color: '#FFFFFF',
                 padding: '10px 18px',
-                borderRadius: '12px',
+                borderRadius: '10px',
                 fontSize: '13px',
-                fontWeight: 700
+                fontWeight: 800
               }}
             >
               <span>Start in 5 Seconds</span>
@@ -819,8 +1155,8 @@ export default function CustomerSipPage() {
                   key={fund.id}
                   onClick={() => setFundDetailsModal(fund)}
                   style={{
-                    background: 'rgba(17, 28, 51, 0.85)',
-                    border: '1px solid rgba(255,255,255,0.08)',
+                    background: '#0B1B32',
+                    border: '1px solid #17385D',
                     borderRadius: '14px',
                     padding: '16px',
                     cursor: 'pointer',
@@ -833,21 +1169,22 @@ export default function CustomerSipPage() {
                     <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                       <div
                         style={{
-                          width: '38px',
-                          height: '38px',
+                          width: '40px',
+                          height: '40px',
                           borderRadius: '10px',
-                          background: 'rgba(0, 153, 255, 0.14)',
-                          border: '1px solid rgba(0, 153, 255, 0.3)',
+                          background: 'rgba(0, 168, 255, 0.14)',
+                          border: '1px solid rgba(0, 168, 255, 0.35)',
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'center',
-                          fontSize: '11px',
+                          fontSize: '10px',
                           fontWeight: 800,
-                          color: '#38BDF8',
+                          color: '#00D5FF',
+                          overflow: 'hidden',
                           flexShrink: 0
                         }}
                       >
-                        {(fund.amc_code || fund.product_name.slice(0, 4)).toUpperCase()}
+                        {(fund.amc_code || fund.product_name).slice(0, 4).toUpperCase()}
                       </div>
                       <div>
                         <div style={{ fontSize: '14px', fontWeight: 700, color: '#FFFFFF', lineHeight: 1.3 }}>
@@ -890,8 +1227,8 @@ export default function CustomerSipPage() {
           {/* Investment Ideas (8-tile grid) */}
           <section
             style={{
-              background: 'rgba(17, 28, 51, 0.65)',
-              border: '1px solid rgba(255,255,255,0.07)',
+              background: '#0B1B32',
+              border: '1px solid #17385D',
               borderRadius: '16px',
               padding: '18px'
             }}
@@ -912,8 +1249,8 @@ export default function CustomerSipPage() {
                   type="button"
                   onClick={() => handleIdeaClick(idea)}
                   style={{
-                    background: '#0B1222',
-                    border: '1px solid rgba(255,255,255,0.08)',
+                    background: '#071426',
+                    border: '1px solid #17385D',
                     borderRadius: '12px',
                     padding: '14px 12px',
                     cursor: 'pointer',
@@ -932,8 +1269,8 @@ export default function CustomerSipPage() {
                     style={{
                       fontSize: '10px',
                       fontWeight: 700,
-                      color: '#A855F7',
-                      background: 'rgba(168, 85, 247, 0.14)',
+                      color: '#00D5FF',
+                      background: 'rgba(0, 213, 255, 0.12)',
                       padding: '2px 8px',
                       borderRadius: '999px'
                     }}
@@ -948,8 +1285,8 @@ export default function CustomerSipPage() {
           {/* Fund Categories */}
           <section
             style={{
-              background: 'rgba(17, 28, 51, 0.65)',
-              border: '1px solid rgba(255,255,255,0.07)',
+              background: '#0B1B32',
+              border: '1px solid #17385D',
               borderRadius: '16px',
               padding: '18px'
             }}
@@ -973,8 +1310,8 @@ export default function CustomerSipPage() {
                   style={{
                     padding: '8px 14px',
                     borderRadius: '10px',
-                    background: '#0B1222',
-                    border: '1px solid rgba(255,255,255,0.1)',
+                    background: '#071426',
+                    border: '1px solid #17385D',
                     color: '#E2E8F0',
                     fontSize: '13px',
                     fontWeight: 600,
@@ -1010,8 +1347,8 @@ export default function CustomerSipPage() {
                     key={fund.id}
                     onClick={() => setFundDetailsModal(fund)}
                     style={{
-                      background: 'rgba(17, 28, 51, 0.85)',
-                      border: '1px solid rgba(255,255,255,0.08)',
+                      background: '#0B1B32',
+                      border: '1px solid #17385D',
                       borderRadius: '14px',
                       padding: '16px',
                       cursor: 'pointer',
@@ -1083,8 +1420,8 @@ export default function CustomerSipPage() {
                   width: '36px',
                   height: '36px',
                   borderRadius: '10px',
-                  background: 'rgba(17, 28, 51, 0.9)',
-                  border: '1px solid rgba(255,255,255,0.1)',
+                  background: '#071426',
+                  border: '1px solid #17385D',
                   color: '#FFFFFF',
                   display: 'flex',
                   alignItems: 'center',
@@ -1111,8 +1448,8 @@ export default function CustomerSipPage() {
                 value={selectedCategory}
                 onChange={(e) => setSelectedCategory(e.target.value)}
                 style={{
-                  background: '#0B1222',
-                  border: '1px solid rgba(255,255,255,0.12)',
+                  background: '#071426',
+                  border: '1px solid #17385D',
                   color: '#FFFFFF',
                   borderRadius: '10px',
                   padding: '8px 12px',
@@ -1130,8 +1467,8 @@ export default function CustomerSipPage() {
                 value={sortBy}
                 onChange={(e) => setSortBy(e.target.value)}
                 style={{
-                  background: '#0B1222',
-                  border: '1px solid rgba(255,255,255,0.12)',
+                  background: '#071426',
+                  border: '1px solid #17385D',
                   color: '#FFFFFF',
                   borderRadius: '10px',
                   padding: '8px 12px',
@@ -1176,8 +1513,8 @@ export default function CustomerSipPage() {
                 <div
                   key={fund.id}
                   style={{
-                    background: 'rgba(17, 28, 51, 0.85)',
-                    border: '1px solid rgba(255,255,255,0.08)',
+                    background: '#0B1B32',
+                    border: '1px solid #17385D',
                     borderRadius: '14px',
                     padding: '16px 18px',
                     display: 'flex',
@@ -1192,17 +1529,19 @@ export default function CustomerSipPage() {
                           width: '40px',
                           height: '40px',
                           borderRadius: '10px',
-                          background: 'rgba(0, 153, 255, 0.14)',
-                          border: '1px solid rgba(0, 153, 255, 0.3)',
+                          background: 'rgba(0, 168, 255, 0.14)',
+                          border: '1px solid rgba(0, 168, 255, 0.35)',
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'center',
-                          fontSize: '11px',
+                          fontSize: '10px',
                           fontWeight: 800,
-                          color: '#38BDF8'
+                          color: '#00D5FF',
+                          overflow: 'hidden',
+                          flexShrink: 0
                         }}
                       >
-                        {(fund.amc_code || fund.product_name.slice(0, 4)).toUpperCase()}
+                        {(fund.amc_code || fund.product_name).slice(0, 4).toUpperCase()}
                       </div>
                       <div>
                         <div style={{ fontSize: '15px', fontWeight: 700, color: '#FFFFFF' }}>{fund.product_name}</div>
@@ -1219,9 +1558,9 @@ export default function CustomerSipPage() {
                         style={{
                           padding: '8px 10px',
                           borderRadius: '9px',
-                          background: watchlistIds.includes(fund.id) ? 'rgba(245, 158, 11, 0.16)' : '#0B1222',
-                          border: watchlistIds.includes(fund.id) ? '1px solid rgba(245, 158, 11, 0.45)' : '1px solid rgba(255,255,255,0.12)',
-                          color: watchlistIds.includes(fund.id) ? '#FBBF24' : '#94A3B8',
+                          background: watchlistIds.includes(fund.id) ? 'rgba(245, 158, 11, 0.16)' : '#071426',
+                          border: watchlistIds.includes(fund.id) ? '1px solid rgba(245, 158, 11, 0.45)' : '1px solid #17385D',
+                          color: watchlistIds.includes(fund.id) ? '#FBBF24' : '#A9BDD7',
                           fontSize: '12px',
                           fontWeight: 700,
                           cursor: 'pointer'
@@ -1235,11 +1574,11 @@ export default function CustomerSipPage() {
                         style={{
                           padding: '8px 14px',
                           borderRadius: '9px',
-                          background: 'rgba(168, 85, 247, 0.14)',
-                          border: '1px solid rgba(168, 85, 247, 0.35)',
-                          color: '#E9D5FF',
+                          background: '#071426',
+                          border: '1px solid #17385D',
+                          color: '#00D5FF',
                           fontSize: '12px',
-                          fontWeight: 600,
+                          fontWeight: 700,
                           cursor: 'pointer'
                         }}
                       >
@@ -1251,11 +1590,12 @@ export default function CustomerSipPage() {
                         style={{
                           padding: '8px 16px',
                           borderRadius: '9px',
-                          background: 'linear-gradient(135deg, #A855F7, #7C3AED)',
+                          background: 'linear-gradient(135deg, #087BFF 0%, #00A8FF 100%)',
+                          boxShadow: '0 4px 14px rgba(0, 168, 255, 0.25)',
                           border: 'none',
                           color: '#FFFFFF',
                           fontSize: '12px',
-                          fontWeight: 700,
+                          fontWeight: 800,
                           cursor: 'pointer'
                         }}
                       >
@@ -1303,14 +1643,14 @@ export default function CustomerSipPage() {
       {view === 'wizard' && (
         <div
           style={{
-            background: 'rgba(17, 28, 51, 0.88)',
-            border: '1px solid rgba(255,255,255,0.08)',
+            background: '#0B1B32',
+            border: '1px solid #17385D',
             borderRadius: '18px',
             padding: '22px'
           }}
         >
           {/* Wizard Step Indicator */}
-          {wizardStep !== 'success' && (
+          {wizardStep !== 'result' && wizardStep !== 'processing' && (
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '20px', flexWrap: 'wrap', gap: '10px' }}>
               <button
                 type="button"
@@ -1319,8 +1659,12 @@ export default function CustomerSipPage() {
                   else if (wizardStep === 'plan') setWizardStep('amount');
                   else if (wizardStep === 'fund') setWizardStep('plan');
                   else if (wizardStep === 'details') setWizardStep('fund');
-                  else if (wizardStep === 'pan') setWizardStep('details');
-                  else if (wizardStep === 'pin') setWizardStep('details');
+                  else if (wizardStep === 'pan') setWizardStep('fund');
+                  else if (wizardStep === 'additional_details') setWizardStep('pan');
+                  else if (wizardStep === 'nominee') setWizardStep('additional_details');
+                  else if (wizardStep === 'otp') setWizardStep('nominee');
+                  else if (wizardStep === 'confirm') setWizardStep(investmentAccount?.otp_verified ? 'fund' : 'otp');
+                  else if (wizardStep === 'autopay') setWizardStep('confirm');
                 }}
                 style={{
                   display: 'flex',
@@ -1340,17 +1684,18 @@ export default function CustomerSipPage() {
                 <span>Back</span>
               </button>
 
-              <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                {['amount', 'plan', 'fund', 'details', 'pin'].map((st) => {
-                  const active = wizardStep === st || (st === 'pin' && wizardStep === 'pan');
+              <div style={{ display: 'flex', gap: '5px', alignItems: 'center', flexWrap: 'wrap' }}>
+                {['amount', 'plan', 'fund', 'pan', 'additional_details', 'nominee', 'otp', 'confirm', 'autopay'].map((st) => {
+                  const active = wizardStep === st || (st === 'fund' && wizardStep === 'details');
                   return (
                     <span
                       key={st}
+                      title={st.replace('_', ' ')}
                       style={{
-                        width: active ? '26px' : '10px',
+                        width: active ? '24px' : '9px',
                         height: '8px',
                         borderRadius: '999px',
-                        background: active ? '#A855F7' : 'rgba(255,255,255,0.14)',
+                        background: active ? '#00D5FF' : 'rgba(255,255,255,0.14)',
                         transition: 'all 0.2s'
                       }}
                     />
@@ -1367,9 +1712,10 @@ export default function CustomerSipPage() {
                 <span
                   style={{
                     fontSize: '11px',
-                    fontWeight: 700,
-                    color: '#E9D5FF',
-                    background: 'rgba(168, 85, 247, 0.2)',
+                    fontWeight: 800,
+                    color: '#00D5FF',
+                    background: 'rgba(0, 213, 255, 0.14)',
+                    border: '1px solid rgba(0, 213, 255, 0.35)',
                     padding: '4px 10px',
                     borderRadius: '999px'
                   }}
@@ -1386,7 +1732,7 @@ export default function CustomerSipPage() {
                     'Withdraw or stop anytime — zero lock-in'
                   ].map((pt) => (
                     <div key={pt} style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '13px', color: '#CBD5E1' }}>
-                      <CheckCircle2 size={16} color="#A855F7" style={{ flexShrink: 0 }} />
+                      <CheckCircle2 size={16} color="#00D5FF" style={{ flexShrink: 0 }} />
                       <span>{pt}</span>
                     </div>
                   ))}
@@ -1400,14 +1746,14 @@ export default function CustomerSipPage() {
                     display: 'flex',
                     alignItems: 'center',
                     gap: '10px',
-                    background: '#0B1222',
-                    border: '1px solid rgba(168, 85, 247, 0.45)',
+                    background: '#071426',
+                    border: '1px solid rgba(0, 213, 255, 0.45)',
                     borderRadius: '12px',
                     padding: '0 14px',
                     height: '48px'
                   }}
                 >
-                  <span style={{ fontSize: '18px', fontWeight: 700, color: '#A855F7' }}>₹</span>
+                  <span style={{ fontSize: '18px', fontWeight: 700, color: '#00D5FF' }}>₹</span>
                   <input
                     type="number"
                     min={sipFrequency === 'daily' ? 10 : 100}
@@ -1438,8 +1784,8 @@ export default function CustomerSipPage() {
                       style={{
                         padding: '7px 14px',
                         borderRadius: '999px',
-                        border: Number(sipAmount) === amt ? '1px solid #A855F7' : '1px solid rgba(255,255,255,0.14)',
-                        background: Number(sipAmount) === amt ? 'rgba(168, 85, 247, 0.22)' : '#0B1222',
+                        border: Number(sipAmount) === amt ? '1px solid #00D5FF' : '1px solid #17385D',
+                        background: Number(sipAmount) === amt ? 'rgba(0, 168, 255, 0.22)' : '#071426',
                         color: '#FFFFFF',
                         fontSize: '13px',
                         fontWeight: 600,
@@ -1455,8 +1801,8 @@ export default function CustomerSipPage() {
               {/* Compounding Growth Chart */}
               <div
                 style={{
-                  background: '#0B1222',
-                  border: '1px solid rgba(255,255,255,0.08)',
+                  background: '#071426',
+                  border: '1px solid #17385D',
                   borderRadius: '14px',
                   padding: '18px',
                   display: 'flex',
@@ -1467,18 +1813,20 @@ export default function CustomerSipPage() {
               >
                 <div>
                   <div style={{ fontSize: '13px', color: '#94A3B8' }}>Your money can grow to</div>
-                  <div style={{ fontSize: '26px', fontWeight: 800, color: '#10B981', marginTop: '2px' }}>
+                  <div style={{ fontSize: '26px', fontWeight: 800, color: '#00E599', marginTop: '2px' }}>
                     {formatCompactINR(projected20Y)}
                   </div>
-                  <div style={{ fontSize: '11px', color: '#64748B' }}>Assuming a return of 12% p.a over 20 years</div>
+                  <div style={{ fontSize: '11px', color: '#64748B' }}>
+                    Illustrative projection at 12% p.a. over 20 years (not guaranteed; subject to market risks)
+                  </div>
                 </div>
 
                 {/* SVG Compounding Curve */}
                 <svg viewBox="0 0 360 130" style={{ width: '100%', height: '130px', overflow: 'visible' }}>
                   <defs>
                     <linearGradient id="sipGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#10B981" stopOpacity="0.35" />
-                      <stop offset="100%" stopColor="#10B981" stopOpacity="0.0" />
+                      <stop offset="0%" stopColor="#00E599" stopOpacity="0.35" />
+                      <stop offset="100%" stopColor="#00E599" stopOpacity="0.0" />
                     </linearGradient>
                   </defs>
                   {(() => {
@@ -1492,10 +1840,10 @@ export default function CustomerSipPage() {
                     return (
                       <>
                         <polygon points={area} fill="url(#sipGrad)" />
-                        <polyline points={poly} fill="none" stroke="#10B981" strokeWidth="2.5" />
+                        <polyline points={poly} fill="none" stroke="#00E599" strokeWidth="2.5" />
                         {pts.map((p) => (
                           <g key={p.yr}>
-                            <circle cx={p.x} cy={p.y} r="4" fill="#10B981" stroke="#0B1222" strokeWidth="1.5" />
+                            <circle cx={p.x} cy={p.y} r="4" fill="#00E599" stroke="#071426" strokeWidth="1.5" />
                             <text x={p.x} y="124" textAnchor="middle" fill="#64748B" fontSize="10">
                               {p.yr}y
                             </text>
@@ -1516,8 +1864,9 @@ export default function CustomerSipPage() {
                     borderRadius: '12px',
                     background:
                       numericAmount >= (sipFrequency === 'daily' ? 10 : 100)
-                        ? 'linear-gradient(135deg, #A855F7, #7C3AED)'
+                        ? 'linear-gradient(135deg, #087BFF 0%, #00A8FF 100%)'
                         : '#1E293B',
+                    boxShadow: numericAmount >= (sipFrequency === 'daily' ? 10 : 100) ? '0 4px 16px rgba(0, 168, 255, 0.28)' : 'none',
                     border: 'none',
                     color: '#FFFFFF',
                     fontSize: '14px',
@@ -1558,8 +1907,8 @@ export default function CustomerSipPage() {
                         }
                       }}
                       style={{
-                        background: selected ? 'rgba(168, 85, 247, 0.14)' : '#0B1222',
-                        border: selected ? '1.5px solid #A855F7' : '1px solid rgba(255,255,255,0.08)',
+                        background: selected ? 'rgba(0, 168, 255, 0.14)' : '#071426',
+                        border: selected ? '1.5px solid #00D5FF' : '1px solid #17385D',
                         borderRadius: '14px',
                         padding: '16px',
                         cursor: 'pointer',
@@ -1578,14 +1927,14 @@ export default function CustomerSipPage() {
                             width: '20px',
                             height: '20px',
                             borderRadius: '50%',
-                            border: selected ? '6px solid #10B981' : '2px solid #475569',
-                            background: '#0B1222'
+                            border: selected ? '6px solid #00E599' : '2px solid #475569',
+                            background: '#071426'
                           }}
                         />
                       </div>
                       <div style={{ fontSize: '20px', fontWeight: 800, color: '#FFFFFF' }}>
                         {tier.returns}{' '}
-                        <span style={{ fontSize: '12px', fontWeight: 500, color: '#94A3B8' }}>returns per annum</span>
+                        <span style={{ fontSize: '12px', fontWeight: 500, color: '#94A3B8' }}>indicative range p.a.*</span>
                       </div>
                       <div style={{ fontSize: '12px', color: '#94A3B8', lineHeight: 1.4 }}>{tier.desc}</div>
                       {selected && (
@@ -1604,7 +1953,8 @@ export default function CustomerSipPage() {
                             marginTop: '4px',
                             padding: '10px',
                             borderRadius: '10px',
-                            background: 'linear-gradient(135deg, #A855F7, #7C3AED)',
+                            background: 'linear-gradient(135deg, #087BFF 0%, #00A8FF 100%)',
+                            boxShadow: '0 4px 14px rgba(0, 168, 255, 0.25)',
                             border: 'none',
                             color: '#FFFFFF',
                             fontSize: '13px',
@@ -1623,7 +1973,7 @@ export default function CustomerSipPage() {
           )}
 
           {/* FALLBACK WHEN SCHEME DATA IS LOADING, EMPTY, OR FAILED */}
-          {(wizardStep === 'fund' || wizardStep === 'details' || wizardStep === 'pin') && !activeFund && (
+          {(wizardStep === 'fund' || wizardStep === 'details' || wizardStep === 'confirm' || wizardStep === 'autopay') && !activeFund && (
             <div style={{ padding: '32px 16px', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '12px', alignItems: 'center' }}>
               {loading ? (
                 <div style={{ color: '#94A3B8', fontSize: '14px' }}>Loading mutual fund schemes...</div>
@@ -1668,8 +2018,8 @@ export default function CustomerSipPage() {
               {/* Primary Selected Fund Card */}
               <div
                 style={{
-                  background: '#0B1222',
-                  border: '1.5px solid rgba(168, 85, 247, 0.5)',
+                  background: '#071426',
+                  border: '1.5px solid rgba(0, 213, 255, 0.45)',
                   borderRadius: '16px',
                   padding: '18px',
                   display: 'flex',
@@ -1684,16 +2034,19 @@ export default function CustomerSipPage() {
                         width: '44px',
                         height: '44px',
                         borderRadius: '12px',
-                        background: 'rgba(168, 85, 247, 0.16)',
-                        color: '#E9D5FF',
+                        background: 'rgba(0, 168, 255, 0.16)',
+                        border: '1px solid rgba(0, 213, 255, 0.35)',
+                        color: '#00D5FF',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
                         fontWeight: 800,
-                        fontSize: '12px'
+                        fontSize: '11px',
+                        overflow: 'hidden',
+                        flexShrink: 0
                       }}
                     >
-                      {(activeFund.amc_code || 'FUND').toUpperCase()}
+                      {(activeFund.amc_code || activeFund.product_name || 'FUND').slice(0, 4).toUpperCase()}
                     </div>
                     <div>
                       <div style={{ fontSize: '17px', fontWeight: 700, color: '#FFFFFF' }}>{activeFund.product_name}</div>
@@ -1762,7 +2115,8 @@ export default function CustomerSipPage() {
                       flex: '1 1 220px',
                       padding: '13px',
                       borderRadius: '12px',
-                      background: 'linear-gradient(135deg, #A855F7, #7C3AED)',
+                      background: 'linear-gradient(135deg, #087BFF 0%, #00A8FF 100%)',
+                      boxShadow: '0 4px 16px rgba(0, 168, 255, 0.28)',
                       border: 'none',
                       color: '#FFFFFF',
                       fontSize: '14px',
@@ -1778,11 +2132,11 @@ export default function CustomerSipPage() {
                     style={{
                       padding: '13px 18px',
                       borderRadius: '12px',
-                      background: 'transparent',
-                      border: '1px solid rgba(168, 85, 247, 0.4)',
-                      color: '#E9D5FF',
+                      background: '#0B1B32',
+                      border: '1px solid #17385D',
+                      color: '#00D5FF',
                       fontSize: '13px',
-                      fontWeight: 600,
+                      fontWeight: 700,
                       cursor: 'pointer'
                     }}
                   >
@@ -1805,8 +2159,8 @@ export default function CustomerSipPage() {
                           key={f.id}
                           onClick={() => setSelectedFund(f)}
                           style={{
-                            background: '#0B1222',
-                            border: '1px solid rgba(255,255,255,0.08)',
+                            background: '#071426',
+                            border: '1px solid #17385D',
                             borderRadius: '12px',
                             padding: '14px',
                             cursor: 'pointer',
@@ -1817,11 +2171,11 @@ export default function CustomerSipPage() {
                         >
                           <div>
                             <div style={{ fontSize: '14px', fontWeight: 700, color: '#FFFFFF' }}>{f.product_name}</div>
-                            <div style={{ fontSize: '12px', color: '#10B981', fontWeight: 600, marginTop: '3px' }}>
+                            <div style={{ fontSize: '12px', color: '#00E599', fontWeight: 600, marginTop: '3px' }}>
                               5Y: {Number(f.return_5y || 15).toFixed(2)}% p.a • Min ₹{Number(f.minimum_investment || 100)}
                             </div>
                           </div>
-                          <span style={{ fontSize: '12px', color: '#A855F7', fontWeight: 600 }}>Select</span>
+                          <span style={{ fontSize: '12px', color: '#00D5FF', fontWeight: 700 }}>Select</span>
                         </div>
                       ))}
                   </div>
@@ -1871,8 +2225,8 @@ export default function CustomerSipPage() {
                         style={{
                           padding: '10px 8px',
                           borderRadius: '10px',
-                          border: active ? '1.5px solid #A855F7' : '1px solid rgba(255,255,255,0.1)',
-                          background: !supported ? 'rgba(15,23,42,0.4)' : active ? 'rgba(168,85,247,0.2)' : '#0B1222',
+                          border: active ? '1.5px solid #00D5FF' : '1px solid #17385D',
+                          background: !supported ? 'rgba(15,23,42,0.4)' : active ? 'rgba(0,168,255,0.18)' : '#071426',
                           color: !supported ? '#475569' : '#FFFFFF',
                           fontSize: '12.5px',
                           fontWeight: 700,
@@ -1889,8 +2243,8 @@ export default function CustomerSipPage() {
 
               <div
                 style={{
-                  background: '#0B1222',
-                  border: '1px solid rgba(255,255,255,0.08)',
+                  background: '#071426',
+                  border: '1px solid #17385D',
                   borderRadius: '14px',
                   padding: '14px',
                   display: 'flex',
@@ -1983,13 +2337,13 @@ export default function CustomerSipPage() {
               <button
                 type="button"
                 onClick={() => {
-                  const kycOk = String(investmentAccount?.kyc_status || '').toUpperCase() === 'VERIFIED';
-                  setWizardStep(kycOk ? 'pin' : 'pan');
+                  const kycOk = String(investmentAccount?.kyc_status || '').toUpperCase() === 'VERIFIED' && Boolean(investmentAccount?.otp_verified);
+                  setWizardStep(kycOk ? 'confirm' : 'pan');
                 }}
                 style={{
                   padding: '13px',
                   borderRadius: '12px',
-                  background: 'linear-gradient(135deg, #A855F7, #7C3AED)',
+                  background: 'linear-gradient(135deg, #087BFF, #00A8FF)',
                   border: 'none',
                   color: '#FFFFFF',
                   fontSize: '14px',
@@ -1997,23 +2351,23 @@ export default function CustomerSipPage() {
                   cursor: 'pointer'
                 }}
               >
-                Proceed to {String(investmentAccount?.kyc_status || '').toUpperCase() === 'VERIFIED' ? 'Authorization' : 'Investor KYC'} →
+                Proceed to {String(investmentAccount?.kyc_status || '').toUpperCase() === 'VERIFIED' && investmentAccount?.otp_verified ? 'Investment Summary' : 'Account Creation'} →
               </button>
             </div>
           )}
 
-          {/* STEP 5: PAN & FULL INVESTOR KYC ONBOARDING */}
+          {/* STEP 6: ACCOUNT CREATION (PAN + CONSENT + CONFIRM POPUP) */}
           {wizardStep === 'pan' && (
-            <form onSubmit={handleSavePan} style={{ maxWidth: '480px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            <form onSubmit={handleSavePan} style={{ maxWidth: '500px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '16px' }}>
               <div>
-                <span style={{ fontSize: '11px', fontWeight: 700, color: '#38BDF8', textTransform: 'uppercase' }}>
-                  Account Creation
+                <span style={{ fontSize: '11px', fontWeight: 700, color: '#00D5FF', textTransform: 'uppercase' }}>
+                  Step 6 of 12 • Account Creation (Demo KYC)
                 </span>
-                <h2 style={{ margin: '6px 0 4px', fontSize: '20px', fontWeight: 700, color: '#FFFFFF' }}>
+                <h2 style={{ margin: '6px 0 4px', fontSize: '21px', fontWeight: 700, color: '#FFFFFF' }}>
                   Let&apos;s set up your investment account
                 </h2>
                 <p style={{ margin: 0, fontSize: '13px', color: '#94A3B8' }}>
-                  It&apos;s free and completely digital
+                  It&apos;s free and completely digital • SEBI / KRA Demo Flow
                 </p>
               </div>
 
@@ -2029,109 +2383,31 @@ export default function CustomerSipPage() {
                   placeholder="e.g. ABCDE1234F"
                   style={{
                     width: '100%',
-                    height: '44px',
+                    height: '46px',
                     padding: '0 14px',
                     borderRadius: '12px',
-                    background: '#0B1222',
-                    border: '1px solid rgba(255,255,255,0.14)',
+                    background: '#050D1B',
+                    border: '1px solid rgba(0, 213, 255, 0.3)',
                     color: '#FFFFFF',
-                    fontSize: '15px',
+                    fontSize: '16px',
                     fontWeight: 700,
-                    letterSpacing: '0.08em'
+                    letterSpacing: '0.1em'
                   }}
                 />
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '4px' }}>
-                    Investor Full Name
-                  </label>
-                  <input
-                    type="text"
-                    value={investorName}
-                    onChange={(e) => setInvestorName(e.target.value)}
-                    placeholder="As per PAN"
-                    style={{ width: '100%', height: '40px', padding: '0 12px', borderRadius: '10px', background: '#0B1222', border: '1px solid rgba(255,255,255,0.14)', color: '#FFFFFF', fontSize: '13px' }}
-                  />
-                </div>
-                <div>
-                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '4px' }}>
-                    Date of Birth
-                  </label>
-                  <input
-                    type="date"
-                    value={investorDob}
-                    onChange={(e) => setInvestorDob(e.target.value)}
-                    style={{ width: '100%', height: '40px', padding: '0 12px', borderRadius: '10px', background: '#0B1222', border: '1px solid rgba(255,255,255,0.14)', color: '#FFFFFF', fontSize: '13px' }}
-                  />
+                <div style={{ fontSize: '11px', color: '#64748B', marginTop: '5px' }}>
+                  PAN format: 5 uppercase letters, 4 digits, 1 uppercase letter
                 </div>
               </div>
 
-              <div>
-                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '4px' }}>
-                  Communication Address
-                </label>
-                <input
-                  type="text"
-                  value={investorAddress}
-                  onChange={(e) => setInvestorAddress(e.target.value)}
-                  placeholder="City, State, PIN"
-                  style={{ width: '100%', height: '40px', padding: '0 12px', borderRadius: '10px', background: '#0B1222', border: '1px solid rgba(255,255,255,0.14)', color: '#FFFFFF', fontSize: '13px' }}
-                />
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '4px' }}>
-                    Nominee Name
-                  </label>
-                  <input
-                    type="text"
-                    value={nomineeName}
-                    onChange={(e) => setNomineeName(e.target.value)}
-                    placeholder="Optional nominee"
-                    style={{ width: '100%', height: '40px', padding: '0 12px', borderRadius: '10px', background: '#0B1222', border: '1px solid rgba(255,255,255,0.14)', color: '#FFFFFF', fontSize: '13px' }}
-                  />
-                </div>
-                <div>
-                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '4px' }}>
-                    Nominee Relation
-                  </label>
-                  <select
-                    value={nomineeRelation}
-                    onChange={(e) => setNomineeRelation(e.target.value)}
-                    style={{ width: '100%', height: '40px', padding: '0 12px', borderRadius: '10px', background: '#0B1222', border: '1px solid rgba(255,255,255,0.14)', color: '#FFFFFF', fontSize: '13px' }}
-                  >
-                    <option value="Spouse">Spouse</option>
-                    <option value="Parent">Parent</option>
-                    <option value="Child">Child</option>
-                    <option value="Sibling">Sibling</option>
-                  </select>
-                </div>
-              </div>
-
-              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', fontSize: '12px', color: '#94A3B8', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={fatcaDeclared}
-                  onChange={(e) => setFatcaDeclared(e.target.checked)}
-                  style={{ marginTop: '2px', accentColor: '#A855F7' }}
-                />
-                <span>
-                  FATCA / CRS Declaration: I am an Indian tax resident and confirm details are accurate.
-                </span>
-              </label>
-
-              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', fontSize: '12px', color: '#94A3B8', cursor: 'pointer' }}>
+              <label style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', fontSize: '12px', color: '#CBD5E1', cursor: 'pointer', background: 'rgba(11, 27, 50, 0.7)', padding: '12px', borderRadius: '10px', border: '1px solid rgba(255,255,255,0.08)' }}>
                 <input
                   type="checkbox"
                   checked={panConsent}
                   onChange={(e) => setPanConsent(e.target.checked)}
-                  style={{ marginTop: '2px', accentColor: '#A855F7' }}
+                  style={{ marginTop: '2px', accentColor: '#00D5FF' }}
                 />
                 <span>
-                  I authorize ApnaPay Wealth to verify my PAN for KYC &amp; mutual fund investment account setup as per SEBI regulations.
+                  I authorize ApnaPay Wealth (Demo) to check &amp; verify my PAN KYC status with KRA/CERSAI and create my mutual fund investment account.
                 </span>
               </label>
 
@@ -2143,7 +2419,7 @@ export default function CustomerSipPage() {
                 style={{
                   padding: '13px',
                   borderRadius: '12px',
-                  background: 'linear-gradient(135deg, #A855F7, #7C3AED)',
+                  background: 'linear-gradient(135deg, #087BFF, #00A8FF)',
                   border: 'none',
                   color: '#FFFFFF',
                   fontSize: '14px',
@@ -2156,188 +2432,189 @@ export default function CustomerSipPage() {
             </form>
           )}
 
-          {/* STEP 6: PAYMENT SOURCE & UPI PIN */}
-          {wizardStep === 'pin' && activeFund && (
-            <form onSubmit={handleExecuteSip} style={{ maxWidth: '520px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          {/* STEP 7: ADDITIONAL PERSONAL DETAILS */}
+          {wizardStep === 'additional_details' && (
+            <form onSubmit={handleSaveAdditionalDetails} style={{ maxWidth: '580px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '14px' }}>
               <div>
-                <h2 style={{ margin: 0, fontSize: '20px', fontWeight: 700, color: '#FFFFFF' }}>
-                  Authorize First SIP Installment
+                <span style={{ fontSize: '11px', fontWeight: 700, color: '#00D5FF', textTransform: 'uppercase' }}>
+                  Step 7 of 12 • Additional Personal Details
+                </span>
+                <h2 style={{ margin: '4px 0 2px', fontSize: '20px', fontWeight: 700, color: '#FFFFFF' }}>
+                  Complete Your Investor Profile
                 </h2>
-                <p style={{ margin: '4px 0 0', fontSize: '12px', color: '#94A3B8' }}>
-                  Verify payment method and enter your UPI / Security PIN
+                <p style={{ margin: 0, fontSize: '12px', color: '#94A3B8' }}>
+                  Verified PAN: <strong style={{ color: '#38BDF8' }}>{panInput || investmentAccount?.pan_number}</strong>
                 </p>
               </div>
 
-              {/* Order Summary */}
-              <div
-                style={{
-                  background: '#0B1222',
-                  border: '1px solid rgba(255,255,255,0.08)',
-                  borderRadius: '12px',
-                  padding: '14px',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '8px',
-                  fontSize: '13px'
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span style={{ color: '#94A3B8' }}>Fund</span>
-                  <span style={{ color: '#FFFFFF', fontWeight: 700 }}>{activeFund.product_name}</span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span style={{ color: '#94A3B8' }}>SIP Amount ({sipFrequency})</span>
-                  <span style={{ color: '#10B981', fontWeight: 800 }}>₹{Number(sipAmount).toLocaleString('en-IN')}</span>
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span style={{ color: '#94A3B8' }}>SIP Debit Day</span>
-                  <span style={{ color: '#FFFFFF', fontWeight: 600 }}>{sipDay}th of every month</span>
-                </div>
-                {investmentAccount?.pan_number && (
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: '#94A3B8' }}>PAN Verified</span>
-                    <span style={{ color: '#38BDF8', fontWeight: 600 }}>{investmentAccount.pan_number}</span>
-                  </div>
-                )}
-              </div>
-
-              {/* Payment Source */}
-              <div>
-                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '8px' }}>
-                  Pay First Installment & Setup Mandate via
-                </label>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  <label
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '12px',
-                      borderRadius: '10px',
-                      background: '#0B1222',
-                      border: paymentSource === 'wallet' ? '1.5px solid #A855F7' : '1px solid rgba(255,255,255,0.1)',
-                      cursor: 'pointer'
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                      <Wallet size={17} color="#38BDF8" />
-                      <div>
-                        <div style={{ fontSize: '13px', fontWeight: 700, color: '#FFFFFF' }}>ApnaPay Wallet</div>
-                        <div style={{ fontSize: '11px', color: '#94A3B8' }}>
-                          Available: ₹{walletBalance.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                        </div>
-                      </div>
-                    </div>
-                    <input
-                      type="radio"
-                      name="sipPaySource"
-                      checked={paymentSource === 'wallet'}
-                      onChange={() => setPaymentSource('wallet')}
-                    />
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '4px' }}>
+                    Applicant Type *
                   </label>
-
-                  {bankAccounts.map((bank) => {
-                    const key = `bank:${bank.id}`;
-                    return (
-                      <label
-                        key={bank.id}
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    {['Self', 'Other'].map((tp) => (
+                      <button
+                        key={tp}
+                        type="button"
+                        onClick={() => setApplicantType(tp)}
                         style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          padding: '12px',
+                          flex: 1,
+                          height: '40px',
                           borderRadius: '10px',
-                          background: '#0B1222',
-                          border: paymentSource === key ? '1.5px solid #A855F7' : '1px solid rgba(255,255,255,0.1)',
+                          border: applicantType === tp ? '1.5px solid #00D5FF' : '1px solid rgba(255,255,255,0.14)',
+                          background: applicantType === tp ? 'rgba(0, 213, 255, 0.14)' : '#050D1B',
+                          color: '#FFFFFF',
+                          fontWeight: 600,
+                          fontSize: '13px',
                           cursor: 'pointer'
                         }}
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                          <Building2 size={17} color="#A855F7" />
-                          <div>
-                            <div style={{ fontSize: '13px', fontWeight: 700, color: '#FFFFFF' }}>
-                              {bank.bankName} ({bank.maskedAccountNumber})
-                            </div>
-                            <div style={{ fontSize: '11px', color: '#94A3B8' }}>UPI Autopay Mandate</div>
-                          </div>
-                        </div>
-                        <input
-                          type="radio"
-                          name="sipPaySource"
-                          checked={paymentSource === key}
-                          onChange={() => setPaymentSource(key)}
-                        />
-                      </label>
-                    );
-                  })}
+                        {tp}
+                      </button>
+                    ))}
+                  </div>
+                </div>
 
-                  <label
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '12px',
-                      borderRadius: '10px',
-                      background: '#0B1222',
-                      border: paymentSource === 'razorpay' ? '1.5px solid #00D5FF' : '1px solid rgba(255,255,255,0.1)',
-                      cursor: 'pointer'
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                      <CreditCard size={17} color="#00D5FF" />
-                      <div>
-                        <div style={{ fontSize: '13px', fontWeight: 700, color: '#FFFFFF' }}>
-                          Razorpay Payment Gateway
-                        </div>
-                        <div style={{ fontSize: '11px', color: '#94A3B8' }}>
-                          UPI, Debit/Credit Card &amp; NetBanking (Live Checkout)
-                        </div>
-                      </div>
-                    </div>
-                    <input
-                      type="radio"
-                      name="sipPaySource"
-                      checked={paymentSource === 'razorpay'}
-                      onChange={() => setPaymentSource('razorpay')}
-                    />
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '4px' }}>
+                    Name as on PAN Card *
                   </label>
+                  <input
+                    type="text"
+                    value={investorName}
+                    onChange={(e) => setInvestorName(e.target.value)}
+                    placeholder="Full name as per PAN"
+                    style={{ width: '100%', height: '40px', padding: '0 12px', borderRadius: '10px', background: '#050D1B', border: '1px solid rgba(255,255,255,0.14)', color: '#FFFFFF', fontSize: '13px' }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '4px' }}>
+                    Email Address *
+                  </label>
+                  <input
+                    type="email"
+                    value={kycEmail}
+                    onChange={(e) => setKycEmail(e.target.value)}
+                    placeholder="investor@email.com"
+                    style={{ width: '100%', height: '40px', padding: '0 12px', borderRadius: '10px', background: '#050D1B', border: '1px solid rgba(255,255,255,0.14)', color: '#FFFFFF', fontSize: '13px' }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '4px' }}>
+                    Date of Birth *
+                  </label>
+                  <input
+                    type="date"
+                    value={investorDob}
+                    onChange={(e) => setInvestorDob(e.target.value)}
+                    style={{ width: '100%', height: '40px', padding: '0 12px', borderRadius: '10px', background: '#050D1B', border: '1px solid rgba(255,255,255,0.14)', color: '#FFFFFF', fontSize: '13px' }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '4px' }}>
+                    Gender *
+                  </label>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    {['Male', 'Female', 'Other'].map((g) => (
+                      <button
+                        key={g}
+                        type="button"
+                        onClick={() => setKycGender(g)}
+                        style={{
+                          flex: 1,
+                          height: '40px',
+                          borderRadius: '10px',
+                          border: kycGender === g ? '1.5px solid #00D5FF' : '1px solid rgba(255,255,255,0.14)',
+                          background: kycGender === g ? 'rgba(0, 213, 255, 0.14)' : '#050D1B',
+                          color: '#FFFFFF',
+                          fontWeight: 600,
+                          fontSize: '12px',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {g}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '4px' }}>
+                    Father&apos;s Full Name *
+                  </label>
+                  <input
+                    type="text"
+                    value={fatherName}
+                    onChange={(e) => setFatherName(e.target.value)}
+                    placeholder="Enter Father's Name"
+                    style={{ width: '100%', height: '40px', padding: '0 12px', borderRadius: '10px', background: '#050D1B', border: '1px solid rgba(255,255,255,0.14)', color: '#FFFFFF', fontSize: '13px' }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '4px' }}>
+                    Annual Income *
+                  </label>
+                  <select
+                    value={annualIncome}
+                    onChange={(e) => setAnnualIncome(e.target.value)}
+                    style={{ width: '100%', height: '40px', padding: '0 12px', borderRadius: '10px', background: '#050D1B', border: '1px solid rgba(255,255,255,0.14)', color: '#FFFFFF', fontSize: '13px' }}
+                  >
+                    {ANNUAL_INCOME_SLABS.map((slab) => (
+                      <option key={slab} value={slab}>{slab}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '4px' }}>
+                    Marital Status *
+                  </label>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    {['MARRIED', 'UNMARRIED', 'OTHERS'].map((ms) => (
+                      <button
+                        key={ms}
+                        type="button"
+                        onClick={() => setMaritalStatus(ms)}
+                        style={{
+                          flex: 1,
+                          height: '40px',
+                          borderRadius: '10px',
+                          border: maritalStatus === ms ? '1.5px solid #00D5FF' : '1px solid rgba(255,255,255,0.14)',
+                          background: maritalStatus === ms ? 'rgba(0, 213, 255, 0.14)' : '#050D1B',
+                          color: '#FFFFFF',
+                          fontWeight: 600,
+                          fontSize: '11px',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {ms}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 
-              {/* PIN Input (hidden when paying via Razorpay Live Checkout) */}
-              {paymentSource === 'razorpay' ? (
-                <div style={{ padding: '11px 12px', borderRadius: '10px', background: 'rgba(0, 213, 255, 0.08)', border: '1px solid rgba(0, 213, 255, 0.25)', fontSize: '12px', color: '#BAE6FD', lineHeight: 1.45 }}>
-                  <strong>Razorpay Secure Checkout:</strong> Click below to complete your payment via Razorpay (UPI / Cards / NetBanking). Your SIP will activate automatically once verified.
-                </div>
-              ) : (
-                <div>
-                  <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '6px' }}>
-                    Enter 4-digit or 6-digit UPI / Security PIN
-                  </label>
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    maxLength={6}
-                    value={pinInput}
-                    onChange={(e) => setPinInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                    placeholder="••••"
-                    style={{
-                      width: '100%',
-                      height: '46px',
-                      padding: '0 14px',
-                      borderRadius: '12px',
-                      background: '#0B1222',
-                      border: '1px solid rgba(255,255,255,0.14)',
-                      color: '#FFFFFF',
-                      fontSize: '18px',
-                      letterSpacing: '0.25em',
-                      textAlign: 'center'
-                    }}
-                  />
-                </div>
-              )}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', background: 'rgba(11, 27, 50, 0.6)', padding: '12px', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.08)' }}>
+                <label style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', fontSize: '12px', color: '#CBD5E1', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={pepDeclared} onChange={(e) => setPepDeclared(e.target.checked)} style={{ marginTop: '2px', accentColor: '#00D5FF' }} />
+                  <span>I am not a Politically Exposed Person (PEP) or related to one.</span>
+                </label>
+                <label style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', fontSize: '12px', color: '#CBD5E1', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={fatcaDeclared} onChange={(e) => setFatcaDeclared(e.target.checked)} style={{ marginTop: '2px', accentColor: '#00D5FF' }} />
+                  <span>I am an Indian Resident &amp; tax resident of India only (FATCA / CRS).</span>
+                </label>
+                <label style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', fontSize: '12px', color: '#CBD5E1', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={mobileDeclared} onChange={(e) => setMobileDeclared(e.target.checked)} style={{ marginTop: '2px', accentColor: '#00D5FF' }} />
+                  <span>This registered mobile number &amp; email belong strictly to me.</span>
+                </label>
+              </div>
 
-              {pinError && <div style={{ color: '#F87171', fontSize: '12px', fontWeight: 600 }}>{pinError}</div>}
+              {detailsError && <div style={{ color: '#F87171', fontSize: '12px', fontWeight: 600 }}>{detailsError}</div>}
 
               <button
                 type="submit"
@@ -2345,52 +2622,668 @@ export default function CustomerSipPage() {
                 style={{
                   padding: '13px',
                   borderRadius: '12px',
-                  background: paymentSource === 'razorpay' ? 'linear-gradient(135deg, #00D5FF, #0077FF)' : 'linear-gradient(135deg, #10B981, #059669)',
+                  background: 'linear-gradient(135deg, #087BFF, #00A8FF)',
                   border: 'none',
-                  color: paymentSource === 'razorpay' ? '#050D1B' : '#FFFFFF',
+                  color: '#FFFFFF',
                   fontSize: '14px',
                   fontWeight: 700,
                   cursor: 'pointer'
                 }}
               >
-                {submitting
-                  ? 'Processing SIP...'
-                  : paymentSource === 'razorpay'
-                    ? `Pay ₹${Number(sipAmount).toLocaleString('en-IN')} via Razorpay & Start SIP`
-                    : `Pay ₹${Number(sipAmount).toLocaleString('en-IN')} & Start SIP`}
+                {submitting ? 'Saving Details...' : 'PROCEED TO ADD NOMINEE →'}
               </button>
             </form>
           )}
 
-          {/* STEP 7: SUCCESS RECEIPT */}
-          {wizardStep === 'success' && sipReceipt && (
-            <div style={{ maxWidth: '480px', margin: '0 auto', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '16px', alignItems: 'center' }}>
+          {/* STEP 8: NOMINEE DETAILS (LATER VS NOW + UP TO 3 NOMINEES) */}
+          {wizardStep === 'nominee' && (
+            <div style={{ maxWidth: '580px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              <div>
+                <span style={{ fontSize: '11px', fontWeight: 700, color: '#00D5FF', textTransform: 'uppercase' }}>
+                  Step 8 of 12 • Nominee Details
+                </span>
+                <h2 style={{ margin: '4px 0 2px', fontSize: '20px', fontWeight: 700, color: '#FFFFFF' }}>
+                  Add Nominee for Your Investments
+                </h2>
+                <p style={{ margin: 0, fontSize: '12px', color: '#94A3B8' }}>
+                  Add up to 3 nominees (totaling 100%) or skip and add later anytime
+                </p>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                <button
+                  type="button"
+                  onClick={() => setNomineeMode('now')}
+                  style={{
+                    padding: '12px',
+                    borderRadius: '12px',
+                    border: nomineeMode === 'now' ? '1.5px solid #00D5FF' : '1px solid rgba(255,255,255,0.12)',
+                    background: nomineeMode === 'now' ? 'rgba(0, 213, 255, 0.14)' : '#050D1B',
+                    color: '#FFFFFF',
+                    textAlign: 'left',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <div style={{ fontSize: '13px', fontWeight: 700 }}>Add nominee now</div>
+                  <div style={{ fontSize: '11px', color: '#94A3B8', marginTop: '2px' }}>Recommended by SEBI</div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNomineeMode('later')}
+                  style={{
+                    padding: '12px',
+                    borderRadius: '12px',
+                    border: nomineeMode === 'later' ? '1.5px solid #00D5FF' : '1px solid rgba(255,255,255,0.12)',
+                    background: nomineeMode === 'later' ? 'rgba(0, 213, 255, 0.14)' : '#050D1B',
+                    color: '#FFFFFF',
+                    textAlign: 'left',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <div style={{ fontSize: '13px', fontWeight: 700 }}>Add nominee later</div>
+                  <div style={{ fontSize: '11px', color: '#94A3B8', marginTop: '2px' }}>Opt-out / complete later</div>
+                </button>
+              </div>
+
+              {nomineeMode === 'now' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  {nomineesList.map((nom, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        background: '#050D1B',
+                        border: '1px solid rgba(255,255,255,0.1)',
+                        borderRadius: '14px',
+                        padding: '14px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: '10px'
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span style={{ fontSize: '13px', fontWeight: 700, color: '#38BDF8' }}>Nominee #{idx + 1}</span>
+                        {nomineesList.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setNomineesList((prev) => prev.filter((_, i) => i !== idx))}
+                            style={{ background: 'none', border: 'none', color: '#F87171', fontSize: '12px', cursor: 'pointer', fontWeight: 600 }}
+                          >
+                            Remove
+                          </button>
+                        )}
+                      </div>
+
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '10px' }}>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '11px', color: '#94A3B8', marginBottom: '4px' }}>Full Name *</label>
+                          <input
+                            type="text"
+                            value={nom.name}
+                            onChange={(e) =>
+                              setNomineesList((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item))
+                              )
+                            }
+                            placeholder="Nominee Full Name"
+                            style={{ width: '100%', height: '38px', padding: '0 10px', borderRadius: '8px', background: '#0B1B32', border: '1px solid rgba(255,255,255,0.12)', color: '#FFFFFF', fontSize: '13px' }}
+                          />
+                        </div>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '11px', color: '#94A3B8', marginBottom: '4px' }}>Relation *</label>
+                          <select
+                            value={nom.relation}
+                            onChange={(e) =>
+                              setNomineesList((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, relation: e.target.value } : item))
+                              )
+                            }
+                            style={{ width: '100%', height: '38px', padding: '0 10px', borderRadius: '8px', background: '#0B1B32', border: '1px solid rgba(255,255,255,0.12)', color: '#FFFFFF', fontSize: '13px' }}
+                          >
+                            {['Mother', 'Father', 'Spouse', 'Son', 'Daughter', 'Brother', 'Sister'].map((rel) => (
+                              <option key={rel} value={rel}>{rel}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '11px', color: '#94A3B8', marginBottom: '4px' }}>Age Group *</label>
+                          <select
+                            value={nom.age_group}
+                            onChange={(e) =>
+                              setNomineesList((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, age_group: e.target.value } : item))
+                              )
+                            }
+                            style={{ width: '100%', height: '38px', padding: '0 10px', borderRadius: '8px', background: '#0B1B32', border: '1px solid rgba(255,255,255,0.12)', color: '#FFFFFF', fontSize: '13px' }}
+                          >
+                            <option value="over_18">Over 18 Years</option>
+                            <option value="under_18">Under 18 Years (Minor)</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label style={{ display: 'block', fontSize: '11px', color: '#94A3B8', marginBottom: '4px' }}>Allocation % *</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={100}
+                            value={nom.percentage}
+                            onChange={(e) =>
+                              setNomineesList((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, percentage: Number(e.target.value) } : item))
+                              )
+                            }
+                            style={{ width: '100%', height: '38px', padding: '0 10px', borderRadius: '8px', background: '#0B1B32', border: '1px solid rgba(255,255,255,0.12)', color: '#FFFFFF', fontSize: '13px' }}
+                          />
+                        </div>
+                      </div>
+
+                      {nom.age_group === 'under_18' && (
+                        <div>
+                          <label style={{ display: 'block', fontSize: '11px', color: '#94A3B8', marginBottom: '4px' }}>Guardian Full Name *</label>
+                          <input
+                            type="text"
+                            value={nom.guardian_name || ''}
+                            onChange={(e) =>
+                              setNomineesList((prev) =>
+                                prev.map((item, i) => (i === idx ? { ...item, guardian_name: e.target.value } : item))
+                              )
+                            }
+                            placeholder="Legal Guardian Name"
+                            style={{ width: '100%', height: '38px', padding: '0 10px', borderRadius: '8px', background: '#0B1B32', border: '1px solid rgba(255,255,255,0.12)', color: '#FFFFFF', fontSize: '13px' }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  ))}
+
+                  {nomineesList.length < 3 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setNomineesList((prev) => [
+                          ...prev,
+                          { name: '', relation: 'Father', age_group: 'over_18', guardian_name: '', percentage: 0 }
+                        ])
+                      }
+                      style={{
+                        alignSelf: 'flex-start',
+                        padding: '8px 14px',
+                        borderRadius: '9px',
+                        background: 'rgba(0, 213, 255, 0.1)',
+                        border: '1px solid rgba(0, 213, 255, 0.3)',
+                        color: '#38BDF8',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      + Add Another Nominee ({nomineesList.length}/3)
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {nomineeError && <div style={{ color: '#F87171', fontSize: '12px', fontWeight: 600 }}>{nomineeError}</div>}
+
+              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => handleSaveNominees('later')}
+                  style={{
+                    flex: '1 1 140px',
+                    padding: '12px',
+                    borderRadius: '12px',
+                    background: '#050D1B',
+                    border: '1px solid rgba(255,255,255,0.14)',
+                    color: '#CBD5E1',
+                    fontSize: '13px',
+                    fontWeight: 700,
+                    cursor: 'pointer'
+                  }}
+                >
+                  SKIP FOR NOW
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => handleSaveNominees(nomineeMode)}
+                  style={{
+                    flex: '2 1 200px',
+                    padding: '12px',
+                    borderRadius: '12px',
+                    background: 'linear-gradient(135deg, #087BFF, #00A8FF)',
+                    border: 'none',
+                    color: '#FFFFFF',
+                    fontSize: '14px',
+                    fontWeight: 700,
+                    cursor: 'pointer'
+                  }}
+                >
+                  {submitting ? 'Saving...' : 'SAVE & CONTINUE →'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 9: SECURITY VERIFICATION (BACKEND OTP WITH COOLDOWN) */}
+          {wizardStep === 'otp' && (
+            <form onSubmit={handleVerifyKycOtp} style={{ maxWidth: '460px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              <div>
+                <span style={{ fontSize: '11px', fontWeight: 700, color: '#00D5FF', textTransform: 'uppercase' }}>
+                  Step 9 of 12 • Security Verification
+                </span>
+                <h2 style={{ margin: '4px 0 4px', fontSize: '20px', fontWeight: 700, color: '#FFFFFF' }}>
+                  Verify Your Mobile Number
+                </h2>
+                <p style={{ margin: 0, fontSize: '13px', color: '#94A3B8' }}>
+                  Enter the 6-digit security verification OTP sent to <strong style={{ color: '#FFFFFF' }}>{otpMaskedPhone || 'your registered mobile'}</strong>
+                </p>
+              </div>
+
+              {demoOtpNotice && (
+                <div
+                  style={{
+                    background: 'rgba(0, 213, 255, 0.1)',
+                    border: '1px dashed rgba(0, 213, 255, 0.45)',
+                    borderRadius: '12px',
+                    padding: '12px 14px',
+                    fontSize: '12.5px',
+                    color: '#BAE6FD',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '10px'
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 700, color: '#00D5FF' }}>Sandbox / Demo Mode OTP Notice</div>
+                    <div>Use OTP <strong style={{ color: '#FFFFFF', fontSize: '15px', letterSpacing: '0.1em' }}>{demoOtpNotice}</strong> to verify KYC.</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setOtpCode(demoOtpNotice)}
+                    style={{
+                      padding: '6px 10px',
+                      borderRadius: '8px',
+                      background: 'rgba(0, 213, 255, 0.2)',
+                      border: '1px solid #00D5FF',
+                      color: '#FFFFFF',
+                      fontSize: '11px',
+                      fontWeight: 700,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Auto-Fill
+                  </button>
+                </div>
+              )}
+
+              <div>
+                <label style={{ display: 'block', fontSize: '12px', fontWeight: 600, color: '#CBD5E1', marginBottom: '6px' }}>
+                  6-Digit Security OTP *
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="• • • • • •"
+                  style={{
+                    width: '100%',
+                    height: '48px',
+                    padding: '0 14px',
+                    borderRadius: '12px',
+                    background: '#050D1B',
+                    border: '1px solid rgba(0, 213, 255, 0.3)',
+                    color: '#FFFFFF',
+                    fontSize: '20px',
+                    fontWeight: 700,
+                    letterSpacing: '0.35em',
+                    textAlign: 'center'
+                  }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px' }}>
+                <span style={{ color: '#94A3B8' }}>
+                  {otpCooldown > 0 ? `Resend OTP in ${otpCooldown}s` : "Didn't receive the OTP?"}
+                </span>
+                <button
+                  type="button"
+                  disabled={otpCooldown > 0}
+                  onClick={handleSendKycOtp}
+                  style={{
+                    background: 'none',
+                    border: 'none',
+                    color: otpCooldown > 0 ? '#475569' : '#00D5FF',
+                    fontWeight: 700,
+                    cursor: otpCooldown > 0 ? 'not-allowed' : 'pointer'
+                  }}
+                >
+                  {otpCooldown > 0 ? `Wait ${otpCooldown}s` : 'Resend OTP'}
+                </button>
+              </div>
+
+              {otpError && <div style={{ color: '#F87171', fontSize: '12px', fontWeight: 600 }}>{otpError}</div>}
+
+              <button
+                type="submit"
+                disabled={submitting}
+                style={{
+                  padding: '13px',
+                  borderRadius: '12px',
+                  background: 'linear-gradient(135deg, #00E599, #059669)',
+                  border: 'none',
+                  color: '#050D1B',
+                  fontSize: '14px',
+                  fontWeight: 800,
+                  cursor: 'pointer'
+                }}
+              >
+                {submitting ? 'Verifying OTP...' : 'Verify & Submit KYC →'}
+              </button>
+            </form>
+          )}
+
+          {/* STEP 10: SIP INVESTMENT CONFIRMATION SUMMARY */}
+          {wizardStep === 'confirm' && activeFund && (
+            <div style={{ maxWidth: '540px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+                <div>
+                  <span style={{ fontSize: '11px', fontWeight: 700, color: '#00D5FF', textTransform: 'uppercase' }}>
+                    Step 10 of 12 • Investment Summary
+                  </span>
+                  <h2 style={{ margin: '4px 0 0', fontSize: '20px', fontWeight: 700, color: '#FFFFFF' }}>
+                    Confirm Your SIP Details
+                  </h2>
+                </div>
+                <span style={{ fontSize: '11px', fontWeight: 700, padding: '4px 10px', borderRadius: '999px', background: 'rgba(0, 213, 255, 0.14)', color: '#00D5FF', border: '1px solid rgba(0, 213, 255, 0.35)' }}>
+                  DEMO SANDBOX
+                </span>
+              </div>
+
               <div
                 style={{
-                  width: '64px',
-                  height: '64px',
+                  background: '#050D1B',
+                  border: '1px solid rgba(0, 168, 255, 0.25)',
+                  borderRadius: '14px',
+                  padding: '16px',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '10px',
+                  fontSize: '13px'
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
+                  <span style={{ color: '#94A3B8' }}>Mutual Fund</span>
+                  <span style={{ color: '#FFFFFF', fontWeight: 700, textAlign: 'right' }}>{activeFund.product_name}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#94A3B8' }}>AMC / Provider</span>
+                  <span style={{ color: '#CBD5E1', fontWeight: 600 }}>{activeFund.provider_name}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#94A3B8' }}>SIP Amount</span>
+                  <span style={{ color: '#00E599', fontWeight: 800, fontSize: '15px' }}>₹{Number(sipAmount).toLocaleString('en-IN')}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#94A3B8' }}>Frequency</span>
+                  <span style={{ color: '#FFFFFF', fontWeight: 600, textTransform: 'capitalize' }}>{sipFrequency}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#94A3B8' }}>Selected SIP Date</span>
+                  <span style={{ color: '#FFFFFF', fontWeight: 600 }}>{sipDay}th of every month</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#94A3B8' }}>First / Start Payment Date</span>
+                  <span style={{ color: '#38BDF8', fontWeight: 600 }}>{sipStartDate}</span>
+                </div>
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#94A3B8' }}>KYC &amp; PAN</span>
+                  <span style={{ color: '#00E599', fontWeight: 700 }}>
+                    {investmentAccount?.pan_number || panInput} (Verified ✓)
+                  </span>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px' }}>
+                <button
+                  type="button"
+                  onClick={() => setWizardStep('details')}
+                  style={{ background: 'none', border: 'none', color: '#38BDF8', fontWeight: 600, cursor: 'pointer', padding: 0 }}
+                >
+                  Change Frequency / Date
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWizardStep('pan')}
+                  style={{ background: 'none', border: 'none', color: '#94A3B8', fontWeight: 600, cursor: 'pointer', padding: 0 }}
+                >
+                  Update KYC / Nominee
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setWizardStep('autopay')}
+                style={{
+                  padding: '13px',
+                  borderRadius: '12px',
+                  background: 'linear-gradient(135deg, #087BFF, #00A8FF)',
+                  border: 'none',
+                  color: '#FFFFFF',
+                  fontSize: '14px',
+                  fontWeight: 700,
+                  cursor: 'pointer'
+                }}
+              >
+                Proceed to Demo AutoPay Setup →
+              </button>
+            </div>
+          )}
+
+          {/* STEP 11: DEMO UPI AUTOPAY MANDATE & PAYMENT SETUP */}
+          {wizardStep === 'autopay' && activeFund && (
+            <form onSubmit={handleExecuteSip} style={{ maxWidth: '540px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              <div>
+                <span style={{ fontSize: '11px', fontWeight: 700, color: '#00D5FF', textTransform: 'uppercase' }}>
+                  Step 11 of 12 • AutoPay Mandate Setup (Demo Mode)
+                </span>
+                <h2 style={{ margin: '4px 0 4px', fontSize: '20px', fontWeight: 700, color: '#FFFFFF' }}>
+                  Set Up SIP AutoPay Mandate
+                </h2>
+                <p style={{ margin: 0, fontSize: '12px', color: '#94A3B8' }}>
+                  Simulated UPI AutoPay mandate — no real bank debit or live AMC order
+                </p>
+              </div>
+
+              <div style={{ background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.35)', borderRadius: '12px', padding: '11px 14px', fontSize: '12px', color: '#FDE68A', lineHeight: 1.45 }}>
+                <strong>Demo Simulation Active:</strong> This payment &amp; AutoPay setup runs in Sandbox Mode. No real money is deducted from your ApnaPay Wallet or Bank Account.
+              </div>
+
+              {/* AutoPay Schedule Card */}
+              <div style={{ background: '#050D1B', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '12px', padding: '14px', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', fontSize: '13px' }}>
+                <div>
+                  <div style={{ fontSize: '11px', color: '#64748B' }}>SIP Amount</div>
+                  <div style={{ fontWeight: 800, color: '#00E599', fontSize: '16px' }}>₹{Number(sipAmount).toLocaleString('en-IN')}</div>
+                </div>
+                <div>
+                  <div style={{ fontSize: '11px', color: '#64748B' }}>Frequency &amp; Date</div>
+                  <div style={{ fontWeight: 700, color: '#FFFFFF' }}>{sipFrequency} • Every {sipDay}th</div>
+                </div>
+                <div>
+                  <div style={{ fontSize: '11px', color: '#64748B' }}>Next Payment Date</div>
+                  <div style={{ fontWeight: 600, color: '#38BDF8' }}>{sipStartDate}</div>
+                </div>
+                <div>
+                  <div style={{ fontSize: '11px', color: '#64748B' }}>Mandate Limit</div>
+                  <div style={{ fontWeight: 600, color: '#FFFFFF' }}>₹{Number(sipAmount).toLocaleString('en-IN')} (Demo)</div>
+                </div>
+              </div>
+
+              {/* Payment Source Selection */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                <label style={{ fontSize: '12px', fontWeight: 600, color: '#CBD5E1' }}>Select Demo Payment Method</label>
+                {[
+                  { id: 'upi_autopay', title: 'Demo UPI AutoPay Mandate', sub: 'Simulated @apnapay UPI handle (Zero real debit)' },
+                  { id: 'bank_mandate', title: 'Demo Bank Account e-Mandate', sub: 'Simulated bank AutoPay registration' }
+                ].map((ch) => (
+                  <label
+                    key={ch.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '12px',
+                      borderRadius: '11px',
+                      background: '#050D1B',
+                      border: demoAutoPayChannel === ch.id ? '1.5px solid #00D5FF' : '1px solid rgba(255,255,255,0.1)',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontSize: '13px', fontWeight: 700, color: '#FFFFFF' }}>{ch.title}</div>
+                      <div style={{ fontSize: '11px', color: '#94A3B8' }}>{ch.sub}</div>
+                    </div>
+                    <input
+                      type="radio"
+                      name="demoChannel"
+                      checked={demoAutoPayChannel === ch.id}
+                      onChange={() => setDemoAutoPayChannel(ch.id)}
+                    />
+                  </label>
+                ))}
+              </div>
+
+              {/* Demo Outcome Selector for thorough verification of Success/Pending/Failed states */}
+              <div>
+                <label style={{ display: 'block', fontSize: '11.5px', fontWeight: 600, color: '#94A3B8', marginBottom: '6px' }}>
+                  Simulate Mandate Outcome (Demo Testing Control)
+                </label>
+                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                  {[
+                    { id: 'success', label: 'Success (Active)', color: '#00E599' },
+                    { id: 'pending', label: 'Pending Mandate', color: '#FBBF24' },
+                    { id: 'failed', label: 'Failed Simulation', color: '#F87171' }
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setDemoOutcome(opt.id)}
+                      style={{
+                        flex: '1 1 110px',
+                        padding: '8px 10px',
+                        borderRadius: '9px',
+                        border: demoOutcome === opt.id ? `1.5px solid ${opt.color}` : '1px solid rgba(255,255,255,0.1)',
+                        background: demoOutcome === opt.id ? 'rgba(255,255,255,0.06)' : '#050D1B',
+                        color: demoOutcome === opt.id ? opt.color : '#94A3B8',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {pinError && <div style={{ color: '#F87171', fontSize: '12px', fontWeight: 600 }}>{pinError}</div>}
+
+              <button
+                type="submit"
+                disabled={submitting}
+                style={{
+                  padding: '14px',
+                  borderRadius: '12px',
+                  background: 'linear-gradient(135deg, #00E599, #059669)',
+                  border: 'none',
+                  color: '#050D1B',
+                  fontSize: '14px',
+                  fontWeight: 800,
+                  cursor: submitting ? 'not-allowed' : 'pointer'
+                }}
+              >
+                {submitting ? 'Setting up AutoPay...' : `Invest ₹${Number(sipAmount).toLocaleString('en-IN')} & Start SIP (Demo)`}
+              </button>
+            </form>
+          )}
+
+          {/* STEP 12A: PROCESSING TRANSITION */}
+          {wizardStep === 'processing' && (
+            <div style={{ padding: '48px 16px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '14px' }}>
+              <div
+                style={{
+                  width: '60px',
+                  height: '60px',
                   borderRadius: '50%',
-                  background: 'rgba(16, 185, 129, 0.16)',
-                  border: '1.5px solid #10B981',
+                  background: 'rgba(0, 213, 255, 0.14)',
+                  border: '2px solid #00D5FF',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  color: '#10B981'
+                  color: '#00D5FF'
                 }}
               >
-                <CheckCircle2 size={34} />
+                <RefreshCw size={28} />
               </div>
+              <h3 style={{ margin: 0, fontSize: '20px', fontWeight: 800, color: '#FFFFFF' }}>
+                Connecting Securely...
+              </h3>
+              <p style={{ margin: 0, fontSize: '13px', color: '#94A3B8', maxWidth: '380px' }}>
+                Processing your simulated payment &amp; registering Demo UPI AutoPay Mandate for {activeFund?.product_name}.
+              </p>
+            </div>
+          )}
+
+          {/* STEP 12B: FINAL CONFIRMATION RESULT (SUCCESS / PENDING / FAILED) */}
+          {wizardStep === 'result' && sipReceipt && (
+            <div style={{ maxWidth: '500px', margin: '0 auto', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '16px', alignItems: 'center' }}>
+              <div
+                style={{
+                  width: '66px',
+                  height: '66px',
+                  borderRadius: '50%',
+                  background: sipReceipt.status === 'failed'
+                    ? 'rgba(239, 68, 68, 0.16)'
+                    : sipReceipt.status === 'pending'
+                      ? 'rgba(245, 158, 11, 0.16)'
+                      : 'rgba(0, 229, 153, 0.16)',
+                  border: `1.5px solid ${sipReceipt.status === 'failed' ? '#EF4444' : sipReceipt.status === 'pending' ? '#FBBF24' : '#00E599'}`,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  color: sipReceipt.status === 'failed' ? '#EF4444' : sipReceipt.status === 'pending' ? '#FBBF24' : '#00E599'
+                }}
+              >
+                {sipReceipt.status === 'failed' ? <XCircle size={34} /> : sipReceipt.status === 'pending' ? <Clock size={34} /> : <CheckCircle2 size={34} />}
+              </div>
+
               <div>
-                <h2 style={{ margin: 0, fontSize: '22px', fontWeight: 800, color: '#FFFFFF' }}>SIP Started Successfully!</h2>
-                <p style={{ margin: '4px 0 0', fontSize: '13px', color: '#94A3B8' }}>
-                  First installment paid & recurring SIP mandate activated
+                <span style={{ fontSize: '11px', fontWeight: 700, padding: '3px 10px', borderRadius: '999px', background: 'rgba(0, 213, 255, 0.14)', color: '#00D5FF' }}>
+                  DEMO / SANDBOX ORDER
+                </span>
+                <h2 style={{ margin: '8px 0 4px', fontSize: '22px', fontWeight: 800, color: '#FFFFFF' }}>
+                  {sipReceipt.status === 'failed'
+                    ? 'Demo SIP Payment Failed'
+                    : sipReceipt.status === 'pending'
+                      ? 'Demo SIP Mandate Pending'
+                      : 'SIP Started Successfully!'}
+                </h2>
+                <p style={{ margin: 0, fontSize: '13px', color: '#94A3B8' }}>
+                  {sipReceipt.status === 'failed'
+                    ? 'Simulated Demo AutoPay authorization failed. You can retry safely.'
+                    : sipReceipt.status === 'pending'
+                      ? 'Awaiting Demo AutoPay approval. Order saved with Pending status.'
+                      : 'First simulated installment recorded & Demo AutoPay mandate active.'}
                 </p>
               </div>
 
               <div
                 style={{
                   width: '100%',
-                  background: '#0B1222',
+                  background: '#050D1B',
                   border: '1px solid rgba(255,255,255,0.08)',
                   borderRadius: '14px',
                   padding: '16px',
@@ -2401,62 +3294,116 @@ export default function CustomerSipPage() {
                   textAlign: 'left'
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: '10px' }}>
                   <span style={{ color: '#94A3B8' }}>Fund Name</span>
-                  <span style={{ color: '#FFFFFF', fontWeight: 700 }}>{sipReceipt.product_name}</span>
+                  <span style={{ color: '#FFFFFF', fontWeight: 700, textAlign: 'right' }}>{sipReceipt.product_name}</span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span style={{ color: '#94A3B8' }}>SIP Amount</span>
-                  <span style={{ color: '#10B981', fontWeight: 800 }}>
+                  <span style={{ color: '#94A3B8' }}>SIP Amount &amp; Frequency</span>
+                  <span style={{ color: '#00E599', fontWeight: 800 }}>
                     ₹{Number(sipReceipt.installment_amount).toLocaleString('en-IN')} / {sipReceipt.frequency}
                   </span>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span style={{ color: '#94A3B8' }}>Next Due Date</span>
-                  <span style={{ color: '#FFFFFF', fontWeight: 600 }}>{sipReceipt.next_due_date}</span>
+                  <span style={{ color: '#94A3B8' }}>SIP Debit Day</span>
+                  <span style={{ color: '#FFFFFF', fontWeight: 600 }}>{sipReceipt.sip_day || sipDay}th of every month</span>
                 </div>
-                {sipReceipt.transaction_reference && (
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                  <span style={{ color: '#94A3B8' }}>Next Payment Date</span>
+                  <span style={{ color: '#FFFFFF', fontWeight: 600 }}>{sipReceipt.next_due_date ? String(sipReceipt.next_due_date).slice(0, 10) : '—'}</span>
+                </div>
+                {sipReceipt.order_reference && (
                   <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <span style={{ color: '#94A3B8' }}>Txn Reference</span>
-                    <span style={{ color: '#38BDF8', fontWeight: 600 }}>{sipReceipt.transaction_reference}</span>
+                    <span style={{ color: '#94A3B8' }}>Order / Txn ID</span>
+                    <span style={{ color: '#38BDF8', fontWeight: 600 }}>{sipReceipt.order_reference}</span>
+                  </div>
+                )}
+                {sipReceipt.autopay_mandate_ref && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span style={{ color: '#94A3B8' }}>AutoPay Mandate</span>
+                    <span style={{ color: '#CBD5E1', fontWeight: 600 }}>
+                      {sipReceipt.autopay_mandate_ref} ({String(sipReceipt.autopay_status || '').toUpperCase()})
+                    </span>
                   </div>
                 )}
               </div>
 
-              <div style={{ display: 'flex', gap: '10px', width: '100%' }}>
+              <div style={{ display: 'flex', gap: '10px', width: '100%', flexWrap: 'wrap' }}>
+                {sipReceipt.status === 'failed' ? (
+                  <button
+                    type="button"
+                    onClick={() => setWizardStep('autopay')}
+                    style={{
+                      flex: 1,
+                      padding: '12px',
+                      borderRadius: '10px',
+                      background: 'linear-gradient(135deg, #087BFF, #00A8FF)',
+                      border: 'none',
+                      color: '#FFFFFF',
+                      fontSize: '13px',
+                      fontWeight: 700,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Retry AutoPay
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setView('portfolio')}
+                    style={{
+                      flex: 1,
+                      padding: '12px',
+                      borderRadius: '10px',
+                      background: 'linear-gradient(135deg, #087BFF, #00A8FF)',
+                      border: 'none',
+                      color: '#FFFFFF',
+                      fontSize: '13px',
+                      fontWeight: 700,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    View SIP
+                  </button>
+                )}
+                {sipReceipt.sip_plan_id && (
+                  <button
+                    type="button"
+                    onClick={() => handleViewInstallments({ id: sipReceipt.sip_plan_id, product_name: sipReceipt.product_name })}
+                    style={{
+                      flex: 1,
+                      padding: '12px',
+                      borderRadius: '10px',
+                      background: '#050D1B',
+                      border: '1px solid rgba(0, 213, 255, 0.3)',
+                      color: '#38BDF8',
+                      fontSize: '13px',
+                      fontWeight: 600,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    View Details
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => setView('portfolio')}
-                  style={{
-                    flex: 1,
-                    padding: '12px',
-                    borderRadius: '10px',
-                    background: 'linear-gradient(135deg, #A855F7, #7C3AED)',
-                    border: 'none',
-                    color: '#FFFFFF',
-                    fontSize: '13px',
-                    fontWeight: 700,
-                    cursor: 'pointer'
+                  onClick={() => {
+                    setWizardStep('amount');
+                    setView('hub');
                   }}
-                >
-                  View My SIPs
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setView('hub')}
                   style={{
                     flex: 1,
                     padding: '12px',
                     borderRadius: '10px',
-                    background: '#0B1222',
-                    border: '1px solid rgba(255,255,255,0.12)',
+                    background: '#050D1B',
+                    border: '1px solid rgba(255,255,255,0.14)',
                     color: '#FFFFFF',
                     fontSize: '13px',
                     fontWeight: 600,
                     cursor: 'pointer'
                   }}
                 >
-                  Explore Funds
+                  Done
                 </button>
               </div>
             </div>
@@ -2469,9 +3416,9 @@ export default function CustomerSipPage() {
         <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
             <div>
-              <h2 style={{ margin: 0, fontSize: '18px', fontWeight: 700, color: '#FFFFFF' }}>My Active & Past SIPs</h2>
+              <h2 style={{ margin: 0, fontSize: '18px', fontWeight: 700, color: '#FFFFFF' }}>My SIP Dashboard &amp; Portfolio</h2>
               <p style={{ margin: '2px 0 0', fontSize: '12px', color: '#94A3B8' }}>
-                Manage installments, pause, resume or cancel your SIPs anytime
+                Manage installments, AutoPay mandates, pause, resume or cancel your Demo SIPs anytime
               </p>
             </div>
             <button
@@ -2480,7 +3427,7 @@ export default function CustomerSipPage() {
               style={{
                 padding: '9px 16px',
                 borderRadius: '10px',
-                background: 'linear-gradient(135deg, #A855F7, #7C3AED)',
+                background: 'linear-gradient(135deg, #087BFF, #00A8FF)',
                 border: 'none',
                 color: '#FFFFFF',
                 fontSize: '13px',
@@ -2490,6 +3437,30 @@ export default function CustomerSipPage() {
             >
               + Start New SIP
             </button>
+          </div>
+
+          {/* MySQL-Backed SIP Summary Dashboard Cards */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '10px' }}>
+            {[
+              { label: 'Total SIPs', val: portfolioData?.total_sips ?? mySips.length, color: '#FFFFFF' },
+              { label: 'Active SIPs', val: portfolioData?.active_sips ?? mySips.filter((s) => s.status === 'active').length, color: '#00E599' },
+              { label: 'Pending SIPs', val: portfolioData?.pending_sips ?? mySips.filter((s) => s.status === 'pending').length, color: '#FBBF24' },
+              { label: 'Completed Orders', val: portfolioData?.completed_investments_count ?? 0, color: '#38BDF8' },
+              { label: 'Next SIP Date', val: portfolioData?.next_sip_date || '—', color: '#BAE6FD' }
+            ].map((kpi) => (
+              <div
+                key={kpi.label}
+                style={{
+                  background: '#050D1B',
+                  border: '1px solid rgba(0, 168, 255, 0.2)',
+                  borderRadius: '12px',
+                  padding: '12px 14px'
+                }}
+              >
+                <div style={{ fontSize: '11px', color: '#94A3B8' }}>{kpi.label}</div>
+                <div style={{ fontSize: '18px', fontWeight: 800, color: kpi.color, marginTop: '3px' }}>{kpi.val}</div>
+              </div>
+            ))}
           </div>
 
           {mySips.length === 0 ? (
@@ -2533,19 +3504,25 @@ export default function CustomerSipPage() {
                           borderRadius: '999px',
                           background:
                             sip.status === 'active'
-                              ? 'rgba(16, 185, 129, 0.16)'
-                              : sip.status === 'paused'
+                              ? 'rgba(0, 229, 153, 0.16)'
+                              : sip.status === 'pending' || sip.status === 'paused'
                                 ? 'rgba(245, 158, 11, 0.16)'
                                 : 'rgba(239, 68, 68, 0.16)',
-                          color: sip.status === 'active' ? '#34D399' : sip.status === 'paused' ? '#FBBF24' : '#F87171'
+                          color: sip.status === 'active' ? '#00E599' : (sip.status === 'pending' || sip.status === 'paused') ? '#FBBF24' : '#F87171'
                         }}
                       >
                         {String(sip.status).toUpperCase()}
                       </span>
+                      {sip.is_demo ? (
+                        <span style={{ fontSize: '10px', fontWeight: 700, padding: '2px 7px', borderRadius: '999px', background: 'rgba(0, 213, 255, 0.14)', color: '#00D5FF' }}>
+                          DEMO AUTOPAY
+                        </span>
+                      ) : null}
                     </div>
                     <div style={{ fontSize: '12px', color: '#94A3B8', marginTop: '4px' }}>
                       ₹{Number(sip.installment_amount).toLocaleString('en-IN')} / {sip.frequency} • Next Due:{' '}
                       {sip.next_due_date ? String(sip.next_due_date).slice(0, 10) : '—'}
+                      {sip.autopay_mandate_ref ? ` • Mandate: ${sip.autopay_mandate_ref}` : ''}
                     </div>
                   </div>
 
@@ -2556,8 +3533,8 @@ export default function CustomerSipPage() {
                       style={{
                         padding: '7px 12px',
                         borderRadius: '8px',
-                        background: '#0B1222',
-                        border: '1px solid rgba(255,255,255,0.12)',
+                        background: '#071426',
+                        border: '1px solid #17385D',
                         color: '#E2E8F0',
                         fontSize: '12px',
                         fontWeight: 600,
@@ -2651,9 +3628,9 @@ export default function CustomerSipPage() {
               style={{
                 padding: '8px 14px',
                 borderRadius: '10px',
-                background: 'rgba(168, 85, 247, 0.16)',
-                border: '1px solid rgba(168, 85, 247, 0.35)',
-                color: '#E9D5FF',
+                background: '#071426',
+                border: '1px solid #17385D',
+                color: '#00D5FF',
                 fontSize: '12px',
                 fontWeight: 700,
                 cursor: 'pointer'
@@ -2706,8 +3683,8 @@ export default function CustomerSipPage() {
                   <div
                     key={h.product_id}
                     style={{
-                      background: '#0B1222',
-                      border: '1px solid rgba(255,255,255,0.08)',
+                      background: '#071426',
+                      border: '1px solid #17385D',
                       borderRadius: '12px',
                       padding: '14px',
                       display: 'flex',
@@ -2749,8 +3726,8 @@ export default function CustomerSipPage() {
                   <div
                     key={ord.id}
                     style={{
-                      background: '#0B1222',
-                      border: '1px solid rgba(255,255,255,0.08)',
+                      background: '#071426',
+                      border: '1px solid #17385D',
                       borderRadius: '10px',
                       padding: '12px 14px',
                       display: 'flex',
@@ -2799,8 +3776,8 @@ export default function CustomerSipPage() {
             style={{
               width: '100%',
               maxWidth: '380px',
-              background: '#111C33',
-              border: '1px solid rgba(255,255,255,0.12)',
+              background: '#0B1B32',
+              border: '1px solid #17385D',
               borderRadius: '18px',
               padding: '20px',
               display: 'flex',
@@ -2859,83 +3836,468 @@ export default function CustomerSipPage() {
           }}
         >
           <div
-            style={{
-              width: '100%',
-              maxWidth: '400px',
-              background: '#111C33',
-              border: '1px solid rgba(255,255,255,0.12)',
-              borderRadius: '18px',
-              padding: '20px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '16px'
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0, fontSize: '17px', fontWeight: 700, color: '#FFFFFF' }}>Select Day of SIP</h3>
-              <button
-                type="button"
-                onClick={() => setShowDayModal(false)}
-                style={{ background: 'none', border: 'none', color: '#94A3B8', cursor: 'pointer' }}
-              >
-                <X size={18} />
-              </button>
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: '8px' }}>
-              {Array.from({ length: 28 }, (_, i) => i + 1).map((day) => {
-                const active = sipDay === day;
-                return (
-                  <button
-                    key={day}
-                    type="button"
-                    onClick={() => setSipDay(day)}
-                    style={{
-                      height: '38px',
-                      borderRadius: '50%',
-                      border: 'none',
-                      background: active ? '#10B981' : '#0B1222',
-                      color: '#FFFFFF',
-                      fontSize: '13px',
-                      fontWeight: active ? 800 : 500,
-                      cursor: 'pointer'
-                    }}
-                  >
-                    {day}
-                  </button>
-                );
-              })}
-            </div>
-
-            <button
-              type="button"
-              onClick={handleConfirmDay}
               style={{
                 width: '100%',
-                padding: '12px',
-                borderRadius: '12px',
-                background: 'linear-gradient(135deg, #A855F7, #7C3AED)',
-                border: 'none',
-                color: '#FFFFFF',
-                fontSize: '14px',
-                fontWeight: 700,
-                cursor: 'pointer'
+                maxWidth: '400px',
+                background: '#0B1B32',
+                border: '1px solid #17385D',
+                borderRadius: '18px',
+                padding: '20px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '16px'
               }}
             >
-              SELECT ({sipDay}th)
-            </button>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <h3 style={{ margin: 0, fontSize: '17px', fontWeight: 700, color: '#FFFFFF' }}>Select Day of SIP</h3>
+                <button
+                  type="button"
+                  onClick={() => setShowDayModal(false)}
+                  style={{ background: 'none', border: 'none', color: '#94A3B8', cursor: 'pointer' }}
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 1fr)', gap: '8px' }}>
+                {Array.from({ length: 28 }, (_, i) => i + 1).map((day) => {
+                  const active = sipDay === day;
+                  return (
+                    <button
+                      key={day}
+                      type="button"
+                      onClick={() => setSipDay(day)}
+                      style={{
+                        height: '38px',
+                        borderRadius: '50%',
+                        border: active ? '1.5px solid #00D5FF' : '1px solid #17385D',
+                        background: active ? 'linear-gradient(135deg, #087BFF 0%, #00A8FF 100%)' : '#071426',
+                        color: '#FFFFFF',
+                        fontSize: '13px',
+                        fontWeight: active ? 800 : 500,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      {day}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={handleConfirmDay}
+                style={{
+                  width: '100%',
+                  padding: '12px',
+                  borderRadius: '12px',
+                  background: 'linear-gradient(135deg, #087BFF 0%, #00A8FF 100%)',
+                  boxShadow: '0 4px 16px rgba(0, 168, 255, 0.28)',
+                  border: 'none',
+                  color: '#FFFFFF',
+                  fontSize: '14px',
+                  fontWeight: 700,
+                  cursor: 'pointer'
+                }}
+              >
+                SELECT ({sipDay}th)
+              </button>
           </div>
         </div>
       )}
 
-      {/* ==================== MODAL: FUND DETAILS ==================== */}
-      {fundDetailsModal && (
+      {/* ==================== MODAL: FULL MUTUAL FUND DETAILS (VIDEO STEP 4) ==================== */}
+      {fundDetailsModal && (() => {
+        const fd = buildFundDetailsData(fundDetailsModal, funds, fundChartRange);
+        const navDateStr = fundDetailsModal.nav_date ? String(fundDetailsModal.nav_date).slice(0, 10) : new Date().toISOString().slice(0, 10);
+        const calcFundVal = calcMode === 'sip'
+          ? calcSipFutureValue(calcAmount, calcYears, Number(fundDetailsModal.return_5y || 15) / 100)
+          : Number(calcAmount) * Math.pow(1 + Number(fundDetailsModal.return_5y || 15) / 100, calcYears);
+        const calcFdVal = calcMode === 'sip'
+          ? calcSipFutureValue(calcAmount, calcYears, 0.065)
+          : Number(calcAmount) * Math.pow(1.065, calcYears);
+        const riskText = String(fundDetailsModal.risk_level || 'Very High');
+        const riskColors = [
+          { label: 'Low', color: '#10B981' },
+          { label: 'Low to Mod', color: '#34D399' },
+          { label: 'Moderate', color: '#FACC15' },
+          { label: 'Mod High', color: '#FB923C' },
+          { label: 'High', color: '#F97316' },
+          { label: 'Very High', color: '#EF4444' }
+        ];
+        const activeRiskIdx = riskText.toLowerCase().includes('low')
+          ? 0
+          : riskText.toLowerCase().includes('moderate')
+            ? 2
+            : riskText.toLowerCase().includes('very')
+              ? 5
+              : 4;
+
+        const minSeries = Math.min(...fd.series.map((s) => Math.min(s.fund, s.category))) * 0.95;
+        const maxSeries = Math.max(...fd.series.map((s) => Math.max(s.fund, s.category))) * 1.03;
+        const span = Math.max(1, maxSeries - minSeries);
+        const fundPts = fd.series.map((s, i) => `${14 + (i * 332) / (fd.series.length - 1)},${98 - ((s.fund - minSeries) / span) * 82}`).join(' ');
+        const catPts = fd.series.map((s, i) => `${14 + (i * 332) / (fd.series.length - 1)},${98 - ((s.category - minSeries) / span) * 82}`).join(' ');
+
+        return (
+          <div
+            style={{
+              position: 'fixed',
+              inset: 0,
+              background: 'rgba(2, 6, 23, 0.85)',
+              zIndex: 9990,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              padding: '12px'
+            }}
+          >
+            <div
+              style={{
+                width: '100%',
+                maxWidth: '720px',
+                maxHeight: '90vh',
+                overflowY: 'auto',
+                background: '#071426',
+                border: '1px solid rgba(0, 168, 255, 0.25)',
+                borderRadius: '20px',
+                padding: '22px',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '18px'
+              }}
+            >
+              {/* Header */}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px' }}>
+                <div>
+                  <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', marginBottom: '4px' }}>
+                    <span style={{ fontSize: '10px', fontWeight: 700, padding: '2px 8px', borderRadius: '999px', background: 'rgba(0, 213, 255, 0.14)', color: '#00D5FF' }}>
+                      {fundDetailsModal.plan_option || 'Direct - Growth'}
+                    </span>
+                    <span style={{ fontSize: '10px', fontWeight: 700, padding: '2px 8px', borderRadius: '999px', background: 'rgba(245, 158, 11, 0.14)', color: '#FCD34D' }}>
+                      DEMO SCHEME DATA
+                    </span>
+                  </div>
+                  <h3 style={{ margin: 0, fontSize: '19px', fontWeight: 800, color: '#FFFFFF' }}>
+                    {fundDetailsModal.product_name}
+                  </h3>
+                  <p style={{ margin: '3px 0 0', fontSize: '12px', color: '#94A3B8' }}>
+                    {fundDetailsModal.provider_name} • {fundDetailsModal.sub_category || fundDetailsModal.category} • NAV: <strong style={{ color: '#00E599' }}>₹{Number(fundDetailsModal.nav || 45).toFixed(2)}</strong> (as on {navDateStr})
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFundDetailsModal(null)}
+                  style={{ background: '#0B1B32', border: '1px solid rgba(255,255,255,0.12)', borderRadius: '8px', padding: '6px', color: '#94A3B8', cursor: 'pointer' }}
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              {/* Performance Chart + Range Filters */}
+              <div style={{ background: '#050D1B', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '14px', padding: '14px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '10px' }}>
+                  <div>
+                    <div style={{ fontSize: '11px', color: '#94A3B8' }}>Historical Annualized Return ({fundChartRange})*</div>
+                    <div style={{ display: 'flex', gap: '14px', alignItems: 'baseline', marginTop: '2px' }}>
+                      <span style={{ fontSize: '22px', fontWeight: 800, color: '#00E599' }}>{fd.baseAnnual.toFixed(2)}% p.a.</span>
+                      <span style={{ fontSize: '12px', color: '#94A3B8' }}>Category Avg: {fd.catRate.toFixed(2)}% p.a.</span>
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    {['1Y', '3Y', '5Y', 'MAX'].map((rng) => (
+                      <button
+                        key={rng}
+                        type="button"
+                        onClick={() => setFundChartRange(rng)}
+                        style={{
+                          padding: '5px 10px',
+                          borderRadius: '8px',
+                          border: fundChartRange === rng ? '1px solid #00D5FF' : '1px solid rgba(255,255,255,0.1)',
+                          background: fundChartRange === rng ? 'rgba(0, 213, 255, 0.16)' : '#0B1B32',
+                          color: fundChartRange === rng ? '#00D5FF' : '#94A3B8',
+                          fontSize: '11px',
+                          fontWeight: 700,
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {rng}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <svg viewBox="0 0 360 110" style={{ width: '100%', height: '120px' }}>
+                  <polyline points={catPts} fill="none" stroke="#64748B" strokeWidth="1.8" strokeDasharray="4 3" />
+                  <polyline points={fundPts} fill="none" stroke="#00E599" strokeWidth="2.6" />
+                </svg>
+                <div style={{ display: 'flex', gap: '16px', fontSize: '11px', color: '#94A3B8', marginTop: '4px' }}>
+                  <span style={{ color: '#00E599', fontWeight: 600 }}>● {fundDetailsModal.product_name}</span>
+                  <span>--- Category Average (Indicative)</span>
+                </div>
+              </div>
+
+              {/* CRISP Analysis */}
+              <div style={{ background: '#050D1B', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '14px', padding: '14px' }}>
+                <div style={{ fontSize: '13px', fontWeight: 700, color: '#FFFFFF', marginBottom: '10px' }}>CRISP Fund Snapshot</div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '10px', fontSize: '12px' }}>
+                  <div style={{ background: '#0B1B32', padding: '10px', borderRadius: '10px' }}>
+                    <div style={{ fontSize: '10.5px', color: '#38BDF8', fontWeight: 700 }}>CONSISTENCY</div>
+                    <div style={{ color: '#FFFFFF', marginTop: '3px', fontWeight: 600 }}>{fd.crisp.consistency}</div>
+                  </div>
+                  <div style={{ background: '#0B1B32', padding: '10px', borderRadius: '10px' }}>
+                    <div style={{ fontSize: '10.5px', color: '#38BDF8', fontWeight: 700 }}>RISK VS PEERS</div>
+                    <div style={{ color: '#FFFFFF', marginTop: '3px', fontWeight: 600 }}>{fd.crisp.relativeRisk}</div>
+                  </div>
+                  <div style={{ background: '#0B1B32', padding: '10px', borderRadius: '10px' }}>
+                    <div style={{ fontSize: '10.5px', color: '#38BDF8', fontWeight: 700 }}>INVESTMENT STYLE</div>
+                    <div style={{ color: '#FFFFFF', marginTop: '3px', fontWeight: 600 }}>{fd.crisp.style}</div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Fund Overview & Details Grid */}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))', gap: '10px', background: '#050D1B', padding: '14px', borderRadius: '14px', border: '1px solid rgba(255,255,255,0.08)' }}>
+                {[
+                  { k: 'Fund Size (AUM)', v: `₹${Number(fundDetailsModal.fund_size_cr || 10000).toLocaleString('en-IN')} Cr` },
+                  { k: 'Min. SIP Amount', v: `₹${Number(fundDetailsModal.minimum_investment || 100)}` },
+                  { k: 'Lock-in Period', v: fundDetailsModal.sub_category === 'ELSS' ? '3 Years' : 'No Lock-in' },
+                  { k: 'Withdrawal / Exit Load', v: fundDetailsModal.category === 'Debt' ? 'Nil' : '1% (< 1 Yr)' },
+                  { k: 'Expense Ratio', v: `${Number(fundDetailsModal.expense_ratio || 0.72).toFixed(2)}%` },
+                  { k: 'Since Launch CAGR', v: `${Number(fundDetailsModal.return_since_launch || 15).toFixed(2)}% p.a.` }
+                ].map((item) => (
+                  <div key={item.k}>
+                    <div style={{ fontSize: '11px', color: '#64748B' }}>{item.k}</div>
+                    <div style={{ fontSize: '14px', fontWeight: 700, color: '#FFFFFF', marginTop: '2px' }}>{item.v}</div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Holdings & Allocation Donut + Tabs */}
+              <div style={{ background: '#050D1B', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '14px', padding: '14px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '12px' }}>
+                  <div style={{ fontSize: '13px', fontWeight: 700, color: '#FFFFFF' }}>Holdings &amp; Asset Allocation</div>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    {[
+                      { id: 'holdings', label: 'Top Holdings' },
+                      { id: 'mcap', label: 'Market Cap' },
+                      { id: 'sectors', label: 'Sectors' }
+                    ].map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setFundDetailTab(t.id)}
+                        style={{
+                          padding: '5px 10px',
+                          borderRadius: '8px',
+                          border: fundDetailTab === t.id ? '1px solid #00D5FF' : '1px solid rgba(255,255,255,0.1)',
+                          background: fundDetailTab === t.id ? 'rgba(0, 213, 255, 0.14)' : '#0B1B32',
+                          color: fundDetailTab === t.id ? '#00D5FF' : '#CBD5E1',
+                          fontSize: '11px',
+                          fontWeight: 600,
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {t.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Equity / Debt / Others Strip */}
+                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '12px', fontSize: '12px' }}>
+                  <span style={{ padding: '4px 10px', borderRadius: '8px', background: 'rgba(0, 168, 255, 0.14)', color: '#38BDF8', fontWeight: 700 }}>
+                    Equity: {fd.allocation.equity}%
+                  </span>
+                  <span style={{ padding: '4px 10px', borderRadius: '8px', background: 'rgba(0, 229, 153, 0.14)', color: '#00E599', fontWeight: 700 }}>
+                    Debt: {fd.allocation.debt}%
+                  </span>
+                  <span style={{ padding: '4px 10px', borderRadius: '8px', background: 'rgba(255, 255, 255, 0.08)', color: '#CBD5E1', fontWeight: 700 }}>
+                    Others / Cash: {fd.allocation.others}%
+                  </span>
+                </div>
+
+                {fundDetailTab === 'holdings' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    {fd.topHoldings.map((h) => (
+                      <div key={h.name} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', padding: '7px 10px', borderRadius: '8px', background: '#0B1B32' }}>
+                        <span style={{ color: '#FFFFFF', fontWeight: 600 }}>{h.name} <span style={{ color: '#64748B', fontWeight: 400 }}>({h.sector})</span></span>
+                        <span style={{ color: '#38BDF8', fontWeight: 700 }}>{h.weight}%</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {fundDetailTab === 'mcap' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                    {fd.mcap.map((m) => (
+                      <div key={m.name}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '3px' }}>
+                          <span style={{ color: '#CBD5E1' }}>{m.name}</span>
+                          <span style={{ color: '#FFFFFF', fontWeight: 700 }}>{m.pct}%</span>
+                        </div>
+                        <div style={{ height: '6px', borderRadius: '999px', background: '#0B1B32' }}>
+                          <div style={{ width: `${m.pct}%`, height: '100%', borderRadius: '999px', background: '#00D5FF' }} />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {fundDetailTab === 'sectors' && (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '8px' }}>
+                    {fd.sectors.map((s) => (
+                      <div key={s.name} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', padding: '8px 10px', borderRadius: '8px', background: '#0B1B32' }}>
+                        <span style={{ color: '#CBD5E1' }}>{s.name}</span>
+                        <span style={{ color: '#00E599', fontWeight: 700 }}>{s.pct}%</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Returns Calculator (Fund vs Fixed Deposit) */}
+              <div style={{ background: '#050D1B', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '14px', padding: '14px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '10px' }}>
+                  <div style={{ fontSize: '13px', fontWeight: 700, color: '#FFFFFF' }}>Returns Calculator (Fund vs FD 6.5%)</div>
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    {['sip', 'onetime'].map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setCalcMode(m)}
+                        style={{
+                          padding: '4px 10px',
+                          borderRadius: '8px',
+                          border: calcMode === m ? '1px solid #00D5FF' : '1px solid rgba(255,255,255,0.1)',
+                          background: calcMode === m ? 'rgba(0, 213, 255, 0.14)' : '#0B1B32',
+                          color: calcMode === m ? '#00D5FF' : '#94A3B8',
+                          fontSize: '11px',
+                          fontWeight: 700,
+                          cursor: 'pointer'
+                        }}
+                      >
+                        {m === 'sip' ? 'Monthly SIP' : 'One-Time'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px', marginBottom: '10px' }}>
+                  <div>
+                    <label style={{ fontSize: '11px', color: '#94A3B8' }}>Amount (₹)</label>
+                    <input
+                      type="number"
+                      min={100}
+                      value={calcAmount}
+                      onChange={(e) => setCalcAmount(Math.max(100, Number(e.target.value) || 100))}
+                      style={{ width: '100%', height: '36px', padding: '0 10px', borderRadius: '8px', background: '#0B1B32', border: '1px solid rgba(255,255,255,0.12)', color: '#FFFFFF', fontSize: '13px' }}
+                    />
+                  </div>
+                  <div>
+                    <label style={{ fontSize: '11px', color: '#94A3B8' }}>Duration</label>
+                    <select
+                      value={calcYears}
+                      onChange={(e) => setCalcYears(Number(e.target.value))}
+                      style={{ width: '100%', height: '36px', padding: '0 10px', borderRadius: '8px', background: '#0B1B32', border: '1px solid rgba(255,255,255,0.12)', color: '#FFFFFF', fontSize: '13px' }}
+                    >
+                      {[1, 3, 5, 10].map((y) => (
+                        <option key={y} value={y}>{y} Years</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                  <div style={{ background: '#0B1B32', padding: '10px', borderRadius: '10px' }}>
+                    <div style={{ fontSize: '11px', color: '#94A3B8' }}>Estimated Fund Value*</div>
+                    <div style={{ fontSize: '16px', fontWeight: 800, color: '#00E599' }}>{formatCompactINR(calcFundVal)}</div>
+                  </div>
+                  <div style={{ background: '#0B1B32', padding: '10px', borderRadius: '10px' }}>
+                    <div style={{ fontSize: '11px', color: '#94A3B8' }}>Fixed Deposit (6.5% p.a.)</div>
+                    <div style={{ fontSize: '16px', fontWeight: 700, color: '#CBD5E1' }}>{formatCompactINR(calcFdVal)}</div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Peer Comparison */}
+              {fd.peers.length > 0 && (
+                <div style={{ background: '#050D1B', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '14px', padding: '14px' }}>
+                  <div style={{ fontSize: '13px', fontWeight: 700, color: '#FFFFFF', marginBottom: '8px' }}>Peer Comparison</div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    {fd.peers.map((p) => (
+                      <div key={p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px', padding: '8px 10px', borderRadius: '8px', background: '#0B1B32' }}>
+                        <span style={{ color: '#FFFFFF', fontWeight: 600 }}>{p.product_name}</span>
+                        <span style={{ color: '#00E599', fontWeight: 700 }}>
+                          3Y: {Number(p.return_3y || p.return_5y || 14).toFixed(1)}% • 5Y: {Number(p.return_5y || 15).toFixed(1)}%
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Riskometer & Disclaimer */}
+              <div style={{ background: '#050D1B', border: '1px solid rgba(255,255,255,0.08)', borderRadius: '14px', padding: '14px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+                  <span style={{ fontSize: '13px', fontWeight: 700, color: '#FFFFFF' }}>Riskometer</span>
+                  <span style={{ fontSize: '12px', fontWeight: 800, color: riskColors[activeRiskIdx].color }}>{riskText} Risk</span>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: '4px', marginBottom: '10px' }}>
+                  {riskColors.map((rc, i) => (
+                    <div
+                      key={rc.label}
+                      style={{
+                        height: i === activeRiskIdx ? '12px' : '7px',
+                        alignSelf: 'center',
+                        borderRadius: '4px',
+                        background: rc.color,
+                        opacity: i === activeRiskIdx ? 1 : 0.35
+                      }}
+                      title={rc.label}
+                    />
+                  ))}
+                </div>
+                <div style={{ fontSize: '11px', color: '#94A3B8', lineHeight: 1.45 }}>
+                  *Disclaimer: Historical &amp; indicative Demo figures shown above are for educational illustration only and do NOT guarantee future returns. Mutual fund investments are subject to market risks; read all scheme related documents carefully.
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const chosen = fundDetailsModal;
+                  setFundDetailsModal(null);
+                  setSelectedFund(chosen);
+                  if (chosen.plan_tier) setSelectedPlanTier(chosen.plan_tier);
+                  setShowDayModal(true);
+                  setView('wizard');
+                  setWizardStep('fund');
+                }}
+                style={{
+                  width: '100%',
+                  padding: '13px',
+                  borderRadius: '12px',
+                  background: 'linear-gradient(135deg, #087BFF, #00A8FF)',
+                  border: 'none',
+                  color: '#FFFFFF',
+                  fontSize: '14px',
+                  fontWeight: 700,
+                  cursor: 'pointer'
+                }}
+              >
+                PROCEED TO INVEST →
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ==================== MODAL: PAN CONFIRMATION (VIDEO STEP 6) ==================== */}
+      {showPanConfirmModal && (
         <div
           style={{
             position: 'fixed',
             inset: 0,
-            background: 'rgba(2, 6, 23, 0.78)',
-            zIndex: 9990,
+            background: 'rgba(2, 6, 23, 0.82)',
+            zIndex: 9995,
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
@@ -2945,9 +4307,9 @@ export default function CustomerSipPage() {
           <div
             style={{
               width: '100%',
-              maxWidth: '460px',
-              background: '#111C33',
-              border: '1px solid rgba(255,255,255,0.12)',
+              maxWidth: '400px',
+              background: '#071426',
+              border: '1px solid rgba(0, 213, 255, 0.3)',
               borderRadius: '18px',
               padding: '22px',
               display: 'flex',
@@ -2955,96 +4317,108 @@ export default function CustomerSipPage() {
               gap: '14px'
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-              <div>
-                <h3 style={{ margin: 0, fontSize: '18px', fontWeight: 700, color: '#FFFFFF' }}>
-                  {fundDetailsModal.product_name}
-                </h3>
-                <p style={{ margin: '3px 0 0', fontSize: '12px', color: '#94A3B8' }}>
-                  {fundDetailsModal.provider_name} • {fundDetailsModal.sub_category || fundDetailsModal.category}
-                </p>
-              </div>
+            <div style={{ fontSize: '12px', fontWeight: 700, color: '#FBBF24' }}>CONFIRM PAN NUMBER</div>
+            <h3 style={{ margin: 0, fontSize: '19px', fontWeight: 800, color: '#FFFFFF' }}>
+              Proceed As {panInput.trim().toUpperCase()}?
+            </h3>
+            <p style={{ margin: 0, fontSize: '13px', color: '#94A3B8', lineHeight: 1.5 }}>
+              Please verify your PAN carefully. Your PAN cannot be changed later once your investment account is submitted.
+            </p>
+            <div style={{ display: 'flex', gap: '10px', marginTop: '4px' }}>
               <button
                 type="button"
-                onClick={() => setFundDetailsModal(null)}
-                style={{ background: 'none', border: 'none', color: '#94A3B8', cursor: 'pointer' }}
+                onClick={() => setShowPanConfirmModal(false)}
+                style={{
+                  flex: 1,
+                  padding: '11px',
+                  borderRadius: '10px',
+                  background: '#050D1B',
+                  border: '1px solid rgba(255,255,255,0.14)',
+                  color: '#FFFFFF',
+                  fontWeight: 700,
+                  cursor: 'pointer'
+                }}
               >
-                <X size={18} />
+                CANCEL
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmPanProceed}
+                style={{
+                  flex: 1,
+                  padding: '11px',
+                  borderRadius: '10px',
+                  background: 'linear-gradient(135deg, #087BFF, #00A8FF)',
+                  border: 'none',
+                  color: '#FFFFFF',
+                  fontWeight: 700,
+                  cursor: 'pointer'
+                }}
+              >
+                CONFIRM
               </button>
             </div>
+          </div>
+        </div>
+      )}
 
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '1fr 1fr',
-                gap: '12px',
-                background: '#0B1222',
-                padding: '14px',
-                borderRadius: '12px'
-              }}
-            >
-              <div>
-                <div style={{ fontSize: '11px', color: '#64748B' }}>5Y Return</div>
-                <div style={{ fontSize: '16px', fontWeight: 700, color: '#10B981' }}>
-                  {Number(fundDetailsModal.return_5y || 15).toFixed(2)}% p.a.
-                </div>
-              </div>
-              <div>
-                <div style={{ fontSize: '11px', color: '#64748B' }}>Since Launch</div>
-                <div style={{ fontSize: '16px', fontWeight: 700, color: '#FFFFFF' }}>
-                  {Number(fundDetailsModal.return_since_launch || 15).toFixed(2)}% p.a.
-                </div>
-              </div>
-              <div>
-                <div style={{ fontSize: '11px', color: '#64748B' }}>Min. SIP</div>
-                <div style={{ fontSize: '15px', fontWeight: 700, color: '#FFFFFF' }}>
-                  ₹{Number(fundDetailsModal.minimum_investment || 100)}
-                </div>
-              </div>
-              <div>
-                <div style={{ fontSize: '11px', color: '#64748B' }}>Fund Size (AUM)</div>
-                <div style={{ fontSize: '15px', fontWeight: 700, color: '#FFFFFF' }}>
-                  ₹{Number(fundDetailsModal.fund_size_cr || 10000).toLocaleString('en-IN')} Cr
-                </div>
-              </div>
-              <div>
-                <div style={{ fontSize: '11px', color: '#64748B' }}>Demo NAV</div>
-                <div style={{ fontSize: '15px', fontWeight: 700, color: '#38BDF8' }}>
-                  ₹{Number(fundDetailsModal.nav || 45).toFixed(2)}
-                </div>
-              </div>
-              <div>
-                <div style={{ fontSize: '11px', color: '#64748B' }}>Expense Ratio</div>
-                <div style={{ fontSize: '15px', fontWeight: 700, color: '#FFFFFF' }}>
-                  {Number(fundDetailsModal.expense_ratio || 0.72).toFixed(2)}%
-                </div>
-              </div>
+      {/* ==================== MODAL: KYC IS SUBMITTED (VIDEO STEP 9) ==================== */}
+      {showKycSubmittedModal && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(2, 6, 23, 0.82)',
+            zIndex: 9995,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '16px'
+          }}
+        >
+          <div
+            style={{
+              width: '100%',
+              maxWidth: '400px',
+              background: '#071426',
+              border: '1px solid rgba(0, 229, 153, 0.35)',
+              borderRadius: '18px',
+              padding: '24px',
+              textAlign: 'center',
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'center',
+              gap: '14px'
+            }}
+          >
+            <div style={{ width: '56px', height: '56px', borderRadius: '50%', background: 'rgba(0, 229, 153, 0.16)', color: '#00E599', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <CheckCircle2 size={32} />
             </div>
-            <div style={{ fontSize: '11.5px', color: '#94A3B8', lineHeight: 1.4 }}>
-              Plan: {fundDetailsModal.plan_option || 'Direct - Growth'} • Supported:{' '}
-              {fundDetailsModal.supported_frequencies || 'weekly,monthly,yearly,lumpsum'}. Mutual fund investments are subject to market risks.
-            </div>
-
+            <h3 style={{ margin: 0, fontSize: '20px', fontWeight: 800, color: '#FFFFFF' }}>
+              KYC Is Submitted!
+            </h3>
+            <p style={{ margin: 0, fontSize: '13px', color: '#94A3B8', lineHeight: 1.5 }}>
+              Your details have been submitted &amp; OTP verified successfully. Proceed to review your SIP summary and Demo AutoPay setup.
+            </p>
             <button
               type="button"
               onClick={() => {
-                const chosen = fundDetailsModal;
-                setFundDetailsModal(null);
-                openStartSipWizard(chosen);
+                setShowKycSubmittedModal(false);
+                setWizardStep('confirm');
               }}
               style={{
                 width: '100%',
                 padding: '12px',
                 borderRadius: '12px',
-                background: 'linear-gradient(135deg, #A855F7, #7C3AED)',
+                background: 'linear-gradient(135deg, #00E599, #059669)',
                 border: 'none',
-                color: '#FFFFFF',
+                color: '#050D1B',
                 fontSize: '14px',
-                fontWeight: 700,
+                fontWeight: 800,
                 cursor: 'pointer'
               }}
             >
-              Invest with SIP →
+              Okay, Got It →
             </button>
           </div>
         </div>
@@ -3070,8 +4444,8 @@ export default function CustomerSipPage() {
               maxWidth: '460px',
               maxHeight: '80vh',
               overflowY: 'auto',
-              background: '#111C33',
-              border: '1px solid rgba(255,255,255,0.12)',
+              background: '#0B1B32',
+              border: '1px solid #17385D',
               borderRadius: '18px',
               padding: '20px',
               display: 'flex',
@@ -3099,7 +4473,8 @@ export default function CustomerSipPage() {
                   justifyContent: 'space-between',
                   padding: '10px 12px',
                   borderRadius: '10px',
-                  background: '#0B1222',
+                  background: '#071426',
+                  border: '1px solid #17385D',
                   fontSize: '13px'
                 }}
               >
@@ -3134,8 +4509,8 @@ export default function CustomerSipPage() {
             style={{
               width: '100%',
               maxWidth: '400px',
-              background: '#111C33',
-              border: '1px solid rgba(255,255,255,0.12)',
+              background: '#0B1B32',
+              border: '1px solid #17385D',
               borderRadius: '18px',
               padding: '20px',
               display: 'flex',
@@ -3155,8 +4530,8 @@ export default function CustomerSipPage() {
               style={{
                 padding: '10px 12px',
                 borderRadius: '10px',
-                background: '#0B1222',
-                border: '1px solid rgba(255,255,255,0.12)',
+                background: '#071426',
+                border: '1px solid #17385D',
                 color: '#FFFFFF',
                 fontSize: '13px'
               }}
@@ -3169,8 +4544,8 @@ export default function CustomerSipPage() {
                   flex: 1,
                   padding: '10px',
                   borderRadius: '10px',
-                  background: '#0B1222',
-                  border: '1px solid rgba(255,255,255,0.12)',
+                  background: '#071426',
+                  border: '1px solid #17385D',
                   color: '#FFFFFF',
                   cursor: 'pointer'
                 }}

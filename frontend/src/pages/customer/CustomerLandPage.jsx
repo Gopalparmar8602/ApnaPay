@@ -13,13 +13,19 @@ import {
   XIcon,
   HistoryIcon,
   InfoIcon,
-  RefreshCwIcon
+  RefreshCwIcon,
+  CreditCardIcon,
+  ShieldCheckIcon
 } from '../../components/Icons';
+import { useAuth } from '../../context/AuthContext';
 import landService from '../../services/landService';
+import razorpayService from '../../services/razorpayService';
+import openRazorpayCheckout from '../../utils/razorpayCheckout';
 
 const CustomerLandPage = () => {
   const navigate = useNavigate();
   const location = useLocation();
+  const { user } = useAuth();
   const [activeTab, setActiveTab] = useState(() => {
     return location.state?.activeTab || (new URLSearchParams(location.search).get('tab')) || 'projects';
   });
@@ -59,6 +65,57 @@ const CustomerLandPage = () => {
 
   // Order Details Modal
   const [viewingOrder, setViewingOrder] = useState(null);
+
+  // Real-Time Live Feed & Razorpay Live Gateway State
+  const [liveFeed, setLiveFeed] = useState({
+    razorpayConnected: false,
+    razorpayMode: 'live',
+    razorpayKeyId: '',
+    syncedAt: null
+  });
+  const [payingRazorpay, setPayingRazorpay] = useState(false);
+
+  const loadLiveFeed = async (silent = true) => {
+    try {
+      const res = await landService.getLiveFeed();
+      if (res?.success && res.data) {
+        setLiveFeed({
+          razorpayConnected: Boolean(res.data.razorpayConnected),
+          razorpayMode: res.data.razorpayMode || 'live',
+          razorpayKeyId: res.data.razorpayKeyId || '',
+          syncedAt: res.data.syncedAt || new Date().toISOString()
+        });
+        if (Array.isArray(res.data.projects) && res.data.projects.length > 0) {
+          const mapById = new Map(res.data.projects.map((p) => [p.id, p]));
+          setProjects((prev) =>
+            prev.map((item) => {
+              const live = mapById.get(item.id);
+              if (!live) return item;
+              return {
+                ...item,
+                availableUnits: live.availableUnits,
+                pricePerUnit: live.pricePerUnit,
+                formattedPricePerUnit: `${formatINR(live.pricePerUnit)} / ${item.unitName}`,
+                growthPercentage: live.growthPercentage
+              };
+            })
+          );
+          setSelectedProject((prev) => {
+            if (!prev) return prev;
+            const live = mapById.get(prev.id);
+            if (!live) return prev;
+            return {
+              ...prev,
+              availableUnits: live.availableUnits,
+              pricePerUnit: live.pricePerUnit
+            };
+          });
+        }
+      }
+    } catch (_) {
+      if (!silent) setErrorMsg('Unable to sync real-time Digital Land feed.');
+    }
+  };
 
   // Load Projects
   const loadProjects = async (search = searchProject) => {
@@ -141,21 +198,26 @@ const CustomerLandPage = () => {
     }
   }, [location.state]);
 
-  // Auto-refresh orders and holdings on focus and periodic background sync
+  // Auto-refresh live feed, orders, and holdings in real time (8s interval + window focus)
   useEffect(() => {
-    let timer;
-    if (activeTab === 'transactions') {
-      timer = setInterval(() => {
-        loadTransactions();
-      }, 15000);
-    }
+    loadLiveFeed(true);
+    const timer = setInterval(() => {
+      loadLiveFeed(true);
+      if (activeTab === 'holdings') loadHoldings();
+      else if (activeTab === 'transactions') loadTransactions();
+      else if (activeTab === 'valuations') loadValuations();
+    }, 8000);
+
     const handleFocus = () => {
-      if (activeTab === 'transactions') loadTransactions();
+      loadLiveFeed(true);
+      if (activeTab === 'projects') loadProjects();
+      else if (activeTab === 'transactions') loadTransactions();
       else if (activeTab === 'holdings') loadHoldings();
+      else if (activeTab === 'valuations') loadValuations();
     };
     window.addEventListener('focus', handleFocus);
     return () => {
-      if (timer) clearInterval(timer);
+      clearInterval(timer);
       window.removeEventListener('focus', handleFocus);
     };
   }, [activeTab]);
@@ -165,14 +227,97 @@ const CustomerLandPage = () => {
     loadProjects(searchProject);
   };
 
-  // Open Order Modal
+  // Open Order Modal (supports fractional units when < 1 unit remains)
   const handleOpenOrderModal = (project) => {
     setSelectedProject(project);
     setOrderModalStep('details');
-    setOrderUnits(1);
+    const avail = parseFloat(project?.availableUnits) || 0;
+    setOrderUnits(avail >= 1 ? 1 : Math.max(0.01, Number(avail.toFixed(2))));
     setOrderNotes('');
     setOrderError('');
     setOrderSuccessData(null);
+  };
+
+  // Real-Time Purchase via Razorpay Live Checkout (Instant Allocation)
+  const handlePayWithRazorpay = async () => {
+    if (!selectedProject || payingRazorpay || orderSubmitting) return;
+
+    const units = parseFloat(orderUnits);
+    if (!units || Number.isNaN(units) || units <= 0) {
+      setOrderError('Please enter a valid unit quantity greater than zero.');
+      return;
+    }
+    if (units > selectedProject.availableUnits) {
+      setOrderError(`Only ${selectedProject.availableUnits} ${selectedProject.unitName} available.`);
+      return;
+    }
+
+    const estimated = units * (parseFloat(selectedProject.pricePerUnit) || 0);
+    if (estimated < 1) {
+      setOrderError('Minimum Razorpay checkout amount is ₹1.00.');
+      return;
+    }
+
+    setPayingRazorpay(true);
+    setOrderError('');
+    try {
+      const orderRes = await razorpayService.createLandOrder({
+        projectId: selectedProject.id,
+        units,
+        notes: orderNotes
+      });
+      const orderData = orderRes?.data;
+      if (!orderData?.orderId || !orderData?.keyId) {
+        throw new Error(orderRes?.message || 'Unable to initiate Razorpay checkout.');
+      }
+
+      const rzpResp = await openRazorpayCheckout({
+        keyId: orderData.keyId,
+        orderId: orderData.orderId,
+        amountPaise: orderData.amountPaise,
+        currency: orderData.currency || 'INR',
+        name: 'ApnaPay Digital Land',
+        description: `${orderData.projectName} (${units} ${orderData.unitName})`,
+        prefill: {
+          name: user?.fullName || user?.full_name || '',
+          email: user?.email || '',
+          contact: user?.phone || ''
+        },
+        notes: {
+          purpose: 'digital_land',
+          project_id: String(selectedProject.id),
+          project_name: selectedProject.projectName,
+          units: String(units)
+        }
+      });
+
+      const verifyRes = await razorpayService.verifyLandPayment({
+        ...rzpResp,
+        projectId: selectedProject.id,
+        units,
+        notes: orderNotes
+      });
+
+      if (!verifyRes?.success) {
+        throw new Error(verifyRes?.message || 'Razorpay payment verification failed.');
+      }
+
+      setOrderSuccessData({
+        ...verifyRes.data,
+        message: verifyRes.message,
+        isRazorpayLive: true
+      });
+
+      await Promise.allSettled([loadProjects(), loadHoldings(), loadTransactions(), loadLiveFeed(true)]);
+    } catch (err) {
+      if (err?.dismissed) {
+        setOrderError('Razorpay checkout was cancelled before completing payment.');
+      } else {
+        setOrderError(err?.response?.data?.message || err?.message || 'Razorpay payment failed.');
+      }
+    } finally {
+      setPayingRazorpay(false);
+    }
   };
 
   // Submit Demo Exit Request
@@ -297,6 +442,76 @@ const CustomerLandPage = () => {
           <span>{errorMsg}</span>
         </div>
       )}
+
+      {/* Real-Time Market & Razorpay Live Gateway Bar */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          flexWrap: 'wrap',
+          gap: '10px',
+          background: 'linear-gradient(90deg, rgba(8, 123, 255, 0.12) 0%, rgba(0, 229, 153, 0.1) 100%)',
+          border: '1px solid #17385D',
+          borderRadius: '12px',
+          padding: '10px 14px',
+          marginBottom: '16px',
+          fontSize: '12px'
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '5px',
+              background: liveFeed.razorpayConnected ? 'rgba(0, 229, 153, 0.16)' : 'rgba(245, 158, 11, 0.16)',
+              color: liveFeed.razorpayConnected ? '#00E599' : '#F59E0B',
+              border: `1px solid ${liveFeed.razorpayConnected ? 'rgba(0, 229, 153, 0.35)' : 'rgba(245, 158, 11, 0.35)'}`,
+              padding: '3px 9px',
+              borderRadius: '999px',
+              fontWeight: '800',
+              fontSize: '10.5px',
+              letterSpacing: '0.4px'
+            }}
+          >
+            <ShieldCheckIcon size={12} />
+            ● RAZORPAY {String(liveFeed.razorpayMode || 'live').toUpperCase()} CONNECTED
+          </span>
+          {liveFeed.razorpayKeyId && (
+            <span style={{ color: '#94A3B8', fontFamily: 'monospace', fontSize: '11px' }}>
+              Key: {liveFeed.razorpayKeyId.slice(0, 12)}...{liveFeed.razorpayKeyId.slice(-4)}
+            </span>
+          )}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', color: '#00D5FF', fontWeight: '600', fontSize: '11.5px' }}>
+          <span>● Real-Time Sync Active{liveFeed.syncedAt ? ` (${new Date(liveFeed.syncedAt).toLocaleTimeString('en-IN')})` : ''}</span>
+          <button
+            type="button"
+            onClick={() => {
+              loadLiveFeed(false);
+              if (activeTab === 'projects') loadProjects();
+              else if (activeTab === 'holdings') loadHoldings();
+              else if (activeTab === 'transactions') loadTransactions();
+              else if (activeTab === 'valuations') loadValuations();
+            }}
+            style={{
+              background: '#071426',
+              border: '1px solid #17385D',
+              borderRadius: '6px',
+              color: '#00D5FF',
+              padding: '3px 8px',
+              fontSize: '11px',
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px'
+            }}
+          >
+            <RefreshCwIcon size={11} /> Sync
+          </button>
+        </div>
+      </div>
 
       {/* Navigation Tabs */}
       <div style={{ display: 'flex', gap: '8px', borderBottom: '1px solid #17385D', paddingBottom: '12px', marginBottom: '24px', overflowX: 'auto', WebkitOverflowScrolling: 'touch', whiteSpace: 'nowrap' }}>
@@ -781,7 +996,7 @@ const CustomerLandPage = () => {
                     const badgeColor = isApproved ? '#10B981' : isRejected ? '#EF4444' : '#F59E0B';
 
                     const badgeLabel = isApproved
-                      ? '● APPROVED – Order Approved'
+                      ? (t.razorpayPaymentId ? '● LIVE PAID – Parcel Allocated' : '● APPROVED – Order Approved')
                       : isRejected
                         ? '● REJECTED – Order Rejected'
                         : '● PENDING – Awaiting Admin Approval';
@@ -809,7 +1024,12 @@ const CustomerLandPage = () => {
                           )}
                         </td>
                         <td style={{ padding: '12px 14px', fontFamily: 'monospace', color: '#00A8FF', fontWeight: '600' }}>
-                          {t.orderReference}
+                          <div>{t.orderReference}</div>
+                          {t.razorpayPaymentId && (
+                            <div style={{ fontSize: '10.5px', color: '#00E599', marginTop: '2px' }}>
+                              RZP: {t.razorpayPaymentId}
+                            </div>
+                          )}
                         </td>
                         <td style={{ padding: '12px 14px', color: '#FFFFFF' }}>
                           {t.projectName}
@@ -974,10 +1194,10 @@ const CustomerLandPage = () => {
                     <CheckCircleIcon size={28} />
                   </div>
                   <h3 style={{ fontSize: '20px', fontWeight: '800', color: '#FFFFFF', margin: '0 0 6px 0' }}>
-                    Order Submitted for Approval!
+                    {orderSuccessData.isRazorpayLive ? 'Razorpay Live Payment Verified!' : 'Order Submitted for Approval!'}
                   </h3>
                   <p style={{ color: '#00A8FF', fontSize: '13px', margin: 0, fontWeight: '600' }}>
-                    {orderSuccessData.message || 'Your land order has been submitted and is awaiting admin approval.'}
+                    {orderSuccessData.message || 'Your land order has been processed.'}
                   </p>
                   <p style={{ color: '#A9BDD7', fontSize: '12px', marginTop: '6px' }}>
                     Reference: <strong style={{ color: '#00A8FF', fontFamily: 'monospace' }}>{orderSuccessData.orderReference}</strong>
@@ -997,29 +1217,46 @@ const CustomerLandPage = () => {
                     <span style={{ color: '#A9BDD7' }}>Total Amount:</span>
                     <span style={{ color: '#10B981', fontWeight: '700' }}>{orderSuccessData.formattedTotalAmount || formatINR(orderSuccessData.totalAmount)}</span>
                   </div>
+                  {orderSuccessData.razorpayPaymentId && (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px' }}>
+                      <span style={{ color: '#A9BDD7' }}>Razorpay Payment ID:</span>
+                      <span style={{ color: '#00E599', fontFamily: 'monospace', fontWeight: '700' }}>{orderSuccessData.razorpayPaymentId}</span>
+                    </div>
+                  )}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <span style={{ color: '#A9BDD7' }}>Status:</span>
-                    <span style={{ background: 'rgba(245, 158, 11, 0.15)', color: '#F59E0B', padding: '3px 8px', borderRadius: '8px', fontSize: '11px', fontWeight: '700' }}>
-                      ● AWAITING ADMIN APPROVAL
-                    </span>
+                    {orderSuccessData.isRazorpayLive ? (
+                      <span style={{ background: 'rgba(16, 185, 129, 0.16)', color: '#10B981', padding: '3px 8px', borderRadius: '8px', fontSize: '11px', fontWeight: '700' }}>
+                        ● LIVE PAID &amp; ALLOCATED TO HOLDINGS
+                      </span>
+                    ) : (
+                      <span style={{ background: 'rgba(245, 158, 11, 0.15)', color: '#F59E0B', padding: '3px 8px', borderRadius: '8px', fontSize: '11px', fontWeight: '700' }}>
+                        ● AWAITING ADMIN APPROVAL
+                      </span>
+                    )}
                   </div>
                 </div>
 
-                {/* Clear Approval Workflow Note */}
-                <div style={{ background: 'rgba(245, 158, 11, 0.08)', border: '1px solid rgba(245, 158, 11, 0.25)', borderRadius: '8px', padding: '10px 12px', marginTop: '16px', fontSize: '12px', color: '#fbbf24', lineHeight: '1.4' }}>
-                  <strong>Admin Approval Required:</strong> Your land order has been submitted and is awaiting admin approval. It will appear in your <em>Land Orders & Log</em> tab, and will only be credited to your holdings once approved.
-                </div>
+                {orderSuccessData.isRazorpayLive ? (
+                  <div style={{ background: 'rgba(16, 185, 129, 0.08)', border: '1px solid rgba(16, 185, 129, 0.25)', borderRadius: '8px', padding: '10px 12px', marginTop: '16px', fontSize: '12px', color: '#A7F3D0', lineHeight: '1.4' }}>
+                    <strong>Instant Live Allocation Complete:</strong> Your Digital Land parcel is now credited in <em>My Holdings</em> and inventory has updated in real time.
+                  </div>
+                ) : (
+                  <div style={{ background: 'rgba(245, 158, 11, 0.08)', border: '1px solid rgba(245, 158, 11, 0.25)', borderRadius: '8px', padding: '10px 12px', marginTop: '16px', fontSize: '12px', color: '#fbbf24', lineHeight: '1.4' }}>
+                    <strong>Admin Approval Required:</strong> Your offline order request has been submitted and is awaiting admin approval.
+                  </div>
+                )}
 
                 <div style={{ marginTop: '20px', display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                   <button
                     onClick={() => {
                       setSelectedProject(null);
-                      setActiveTab('transactions');
+                      setActiveTab(orderSuccessData.isRazorpayLive ? 'holdings' : 'transactions');
                     }}
                     className="auth-button"
                     style={{ flex: '1 1 140px', margin: 0, height: '38px', fontSize: '13px' }}
                   >
-                    View Orders & Log
+                    {orderSuccessData.isRazorpayLive ? 'View My Holdings' : 'View Orders & Log'}
                   </button>
                   <button
                     onClick={() => setSelectedProject(null)}
@@ -1041,7 +1278,7 @@ const CustomerLandPage = () => {
                   )}
 
                   <div style={{ fontSize: '12px', fontWeight: '700', color: '#00D5FF', textTransform: 'uppercase', letterSpacing: '0.6px', marginBottom: '10px' }}>
-                    Confirm Demo Investment Order
+                    Confirm Live Razorpay Land Purchase
                   </div>
 
                   <div style={{ background: '#071426', border: '1px solid #17385D', borderRadius: '10px', padding: '14px', fontSize: '13px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -1062,35 +1299,70 @@ const CustomerLandPage = () => {
                       <span style={{ color: '#FFFFFF' }}>{formatINR(selectedProject.pricePerUnit)} / {selectedProject.unitName}</span>
                     </div>
                     <div style={{ borderTop: '1px solid #17385D', paddingTop: '8px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <span style={{ color: '#A9BDD7', fontWeight: '600' }}>Estimated Total:</span>
+                      <span style={{ color: '#A9BDD7', fontWeight: '600' }}>Payable Total:</span>
                       <span style={{ color: '#10B981', fontSize: '17px', fontWeight: '800' }}>
                         {formatINR((parseFloat(orderUnits) || 0) * (selectedProject.pricePerUnit || 0))}
                       </span>
                     </div>
                   </div>
 
-                  <div style={{ background: 'rgba(0, 168, 255, 0.08)', border: '1px solid rgba(0, 168, 255, 0.25)', borderRadius: '8px', padding: '10px 12px', marginTop: '14px', fontSize: '11.5px', color: '#A9BDD7', lineHeight: '1.45' }}>
-                    <strong style={{ color: '#FFFFFF' }}>Demo Investment Notice:</strong> No real money is debited and no real land ownership is created. Order will enter <strong>Pending Approval</strong> status until reviewed by Admin.
+                  <div style={{ background: 'rgba(0, 229, 153, 0.08)', border: '1px solid rgba(0, 229, 153, 0.25)', borderRadius: '8px', padding: '10px 12px', marginTop: '14px', fontSize: '11.5px', color: '#A7F3D0', lineHeight: '1.45' }}>
+                    <strong>Razorpay Live Settlement:</strong> Pay securely via UPI, Card, or NetBanking using Razorpay Live. Once verified, your parcel is allocated to <em>My Holdings</em> immediately in real time.
                   </div>
                 </div>
 
-                <div className="modal-footer">
-                  <button
-                    type="button"
-                    onClick={() => setOrderModalStep('details')}
-                    className="auth-button secondary"
-                    style={{ width: 'auto', padding: '0 16px', height: '38px', fontSize: '13px', margin: 0 }}
-                    disabled={orderSubmitting}
-                  >
-                    Back
-                  </button>
+                <div className="modal-footer" style={{ flexDirection: 'column', gap: '8px', alignItems: 'stretch' }}>
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <button
+                      type="button"
+                      onClick={() => setOrderModalStep('details')}
+                      className="auth-button secondary"
+                      style={{ width: 'auto', padding: '0 16px', height: '42px', fontSize: '13px', margin: 0 }}
+                      disabled={orderSubmitting || payingRazorpay}
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handlePayWithRazorpay}
+                      disabled={payingRazorpay || orderSubmitting}
+                      className="auth-button"
+                      style={{
+                        flex: 1,
+                        height: '42px',
+                        fontSize: '13.5px',
+                        fontWeight: '800',
+                        margin: 0,
+                        background: 'linear-gradient(135deg, #087BFF 0%, #00C6FF 100%)',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '8px'
+                      }}
+                    >
+                      <CreditCardIcon size={16} />
+                      <span>
+                        {payingRazorpay
+                          ? 'Opening Razorpay Live...'
+                          : `Pay ${formatINR((parseFloat(orderUnits) || 0) * (selectedProject.pricePerUnit || 0))} via Razorpay Live`}
+                      </span>
+                    </button>
+                  </div>
                   <button
                     type="submit"
-                    disabled={orderSubmitting}
-                    className="auth-button"
-                    style={{ width: 'auto', padding: '0 20px', height: '38px', fontSize: '13px', margin: 0 }}
+                    disabled={orderSubmitting || payingRazorpay}
+                    style={{
+                      background: 'transparent',
+                      border: '1px solid #17385D',
+                      borderRadius: '8px',
+                      color: '#94A3B8',
+                      height: '34px',
+                      fontSize: '11.5px',
+                      fontWeight: '600',
+                      cursor: 'pointer'
+                    }}
                   >
-                    {orderSubmitting ? 'Submitting Order...' : 'Confirm & Submit Order'}
+                    {orderSubmitting ? 'Submitting Offline Request...' : 'Or Submit Offline Order Request (Admin Approval)'}
                   </button>
                 </div>
               </form>
@@ -1144,10 +1416,10 @@ const CustomerLandPage = () => {
                   <div className="form-group">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px' }}>
                       <label className="form-label" style={{ margin: 0 }}>
-                        Demo Investment Calculator ({selectedProject.unitName})
+                        Digital Land Parcel Calculator ({selectedProject.unitName})
                       </label>
-                      <div style={{ display: 'flex', gap: '6px' }}>
-                        {[1, 5, 10].filter((q) => q <= selectedProject.availableUnits).map((q) => (
+                      <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                        {[0.1, 0.25, 0.5, 1, 5, 10].filter((q) => q <= selectedProject.availableUnits).slice(0, 4).map((q) => (
                           <button
                             key={q}
                             type="button"
@@ -1196,7 +1468,7 @@ const CustomerLandPage = () => {
                       </span>
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: '#6B87A8' }}>
-                      <span>Remaining Availability (after approval):</span>
+                      <span>Remaining Inventory (after live purchase):</span>
                       <span style={{ color: '#A9BDD7', fontWeight: '600' }}>
                         {Math.max(0, Number(((selectedProject.availableUnits || 0) - (parseFloat(orderUnits) || 0)).toFixed(2)))} {selectedProject.unitName}
                       </span>
@@ -1210,13 +1482,13 @@ const CustomerLandPage = () => {
                       value={orderNotes}
                       onChange={(e) => setOrderNotes(e.target.value)}
                       className="form-input"
-                      placeholder="e.g. Demo parcel allocation"
+                      placeholder="e.g. Commercial parcel allocation"
                       maxLength={150}
                     />
                   </div>
 
-                  <div style={{ fontSize: '11px', color: '#6B87A8', marginTop: '6px' }}>
-                    Demo disclaimer: Simulated investment tracking only — does not represent real land ownership.
+                  <div style={{ fontSize: '11px', color: '#00E599', marginTop: '6px' }}>
+                    ● Connected to Razorpay Live Checkout — instant allocation to My Holdings upon payment verification.
                   </div>
                 </div>
 
@@ -1247,7 +1519,7 @@ const CustomerLandPage = () => {
                     className="auth-button"
                     style={{ width: 'auto', padding: '0 20px', height: '38px', fontSize: '13px', margin: 0 }}
                   >
-                    Review &amp; Confirm Order →
+                    Review &amp; Pay via Razorpay →
                   </button>
                 </div>
               </div>
@@ -1415,6 +1687,12 @@ const CustomerLandPage = () => {
                   <span style={{ color: '#A9BDD7' }}>Total Amount:</span>
                   <span style={{ color: '#10B981', fontWeight: '700', fontSize: '15px' }}>{viewingOrder.formattedTotalAmount || formatINR(viewingOrder.totalAmount)}</span>
                 </div>
+                {viewingOrder.razorpayPaymentId && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid #071426', paddingBottom: '6px' }}>
+                    <span style={{ color: '#A9BDD7' }}>Razorpay Payment ID:</span>
+                    <span style={{ color: '#00E599', fontFamily: 'monospace', fontWeight: '700' }}>{viewingOrder.razorpayPaymentId}</span>
+                  </div>
+                )}
                 <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid #071426', paddingBottom: '6px', alignItems: 'center' }}>
                   <span style={{ color: '#A9BDD7' }}>Status:</span>
                   <span

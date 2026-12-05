@@ -1,8 +1,32 @@
 import api from './api';
 
 const digigoldService = {
-  getLiveRate: async () => {
-    const res = await api.get('/digigold/live-rate');
+  getMarketRates: async (refresh = false) => {
+    const res = await api.get('/digital-gold/market-rates', {
+      params: refresh ? { refresh: '1' } : undefined
+    });
+    return res.data;
+  },
+
+  getMarketHistory: async (limit = 20) => {
+    const res = await api.get('/digital-gold/market-history', { params: { limit } });
+    return res.data;
+  },
+
+  getSyncStatus: async () => {
+    const res = await api.get('/digital-gold/sync-status');
+    return res.data;
+  },
+
+  syncMarketRates: async () => {
+    const res = await api.post('/digital-gold/sync');
+    return res.data;
+  },
+
+  getLiveRate: async (rateSource = 'ibja') => {
+    const res = await api.get('/digigold/live-rate', {
+      params: rateSource ? { rateSource } : undefined
+    });
     return res.data;
   },
 

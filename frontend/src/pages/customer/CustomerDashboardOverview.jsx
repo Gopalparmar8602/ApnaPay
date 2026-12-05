@@ -79,8 +79,6 @@ const CustomerDashboardOverview = () => {
   const [featuredLandProject, setFeaturedLandProject] = useState(null);
 
   // Modals state
-  const [qrModalOpen, setQrModalOpen] = useState(false);
-  const [scanPayModalOpen, setScanPayModalOpen] = useState(false);
   const [checkBalanceModalOpen, setCheckBalanceModalOpen] = useState(false);
   const [addMoneyModalOpen, setAddMoneyModalOpen] = useState(false);
   const [sipModalOpen, setSipModalOpen] = useState(false);
@@ -100,8 +98,6 @@ const CustomerDashboardOverview = () => {
 
   // Interaction states
   const [copiedUpi, setCopiedUpi] = useState(false);
-  const [quickAmount, setQuickAmount] = useState('500');
-  const [scanUpiInput, setScanUpiInput] = useState('');
   const [toastMessage, setToastMessage] = useState('');
   const [balanceRefreshing, setBalanceRefreshing] = useState(false);
 
@@ -113,180 +109,12 @@ const CustomerDashboardOverview = () => {
   const [upiPinError, setUpiPinError] = useState('');
   const [fetchedBankBalance, setFetchedBankBalance] = useState(null);
 
-  // My QR Carousel state (0 = Bank UPI QR, 1 = ApnaPay Wallet QR)
-  const [activeQrSlide, setActiveQrSlide] = useState(0);
-  const [qrTouchStartX, setQrTouchStartX] = useState(null);
-
-  // Live QR Camera Scanner states & refs
-  const qrVideoRef = useRef(null);
-  const qrStreamRef = useRef(null);
-  const qrFileInputRef = useRef(null);
-  const [cameraStream, setCameraStream] = useState(null);
-  const [cameraActive, setCameraActive] = useState(false);
-  const [cameraError, setCameraError] = useState('');
-  const [torchOn, setTorchOn] = useState(false);
-  const [scannedPayeeInfo, setScannedPayeeInfo] = useState('');
-
-  const stopQrCamera = useCallback(() => {
-    if (qrStreamRef.current) {
-      qrStreamRef.current.getTracks().forEach((t) => {
-        try { t.stop(); } catch { }
-      });
-      qrStreamRef.current = null;
-    }
-    if (qrVideoRef.current) {
-      qrVideoRef.current.srcObject = null;
-    }
-    setCameraStream(null);
-    setCameraActive(false);
-    setTorchOn(false);
-  }, []);
-
-  const parseScannedQrValue = useCallback((rawValue) => {
-    const val = String(rawValue || '').trim();
-    if (!val) return;
-    if (val.toLowerCase().startsWith('upi://')) {
-      try {
-        const url = new URL(val);
-        const pa = url.searchParams.get('pa') || '';
-        const pn = url.searchParams.get('pn') || '';
-        const am = url.searchParams.get('am') || '';
-        if (pa) setScanUpiInput(pa);
-        if (am && !isNaN(parseFloat(am))) setQuickAmount(String(parseFloat(am)));
-        setScannedPayeeInfo(pn ? `${pn} (${pa})` : pa);
-        showToast(`QR Scanned: ${pn || pa}`);
-        return;
-      } catch { }
-    }
-    setScanUpiInput(val);
-    setScannedPayeeInfo(val);
-    showToast(`QR Scanned: ${val}`);
-  }, []);
-
-  const startQrCamera = useCallback(async () => {
-    setCameraError('');
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setCameraError('Camera API is not supported in this browser. Use Upload QR or manual UPI ID.');
-      return;
-    }
-    try {
-      stopQrCamera();
-      let stream = null;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
-          audio: false
-        });
-      } catch {
-        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-      }
-      qrStreamRef.current = stream;
-      setCameraStream(stream);
-      setCameraActive(true);
-    } catch (err) {
-      const errName = err?.name || '';
-      const errText = err?.message || '';
-      const isSystemDenied = errText.toLowerCase().includes('system');
-      const msg = isSystemDenied
-        ? 'Camera blocked by Windows Privacy Settings. Enable Camera access in Windows Settings → Privacy & Security → Camera, then click Retry.'
-        : errName === 'NotAllowedError' || errName === 'PermissionDeniedError'
-          ? `Camera permission denied (${errText || errName}). Click "Reset permission" in browser address bar or allow camera, then click Retry.`
-          : errName === 'NotFoundError' || errName === 'DevicesNotFoundError'
-            ? 'No camera device found. You can Upload a QR image or enter UPI ID below.'
-            : errName === 'NotReadableError' || errName === 'TrackStartError'
-              ? 'Camera is busy in another app/tab. Close other camera apps and click Retry.'
-              : `Unable to start camera (${errName}: ${errText}). You can Upload a QR image or enter UPI ID below.`;
-      setCameraError(msg);
-      setCameraActive(false);
-    }
-  }, [stopQrCamera]);
-
-  // Attach MediaStream to mounted <video> reliably (even across portal mounts)
-  useEffect(() => {
-    const videoEl = qrVideoRef.current;
-    if (!scanPayModalOpen || !cameraStream || !videoEl) return;
-    videoEl.srcObject = cameraStream;
-    videoEl.play().catch(() => {});
-  }, [scanPayModalOpen, cameraStream]);
-
-  // Start/stop camera automatically when Scan & Pay modal opens/closes
-  useEffect(() => {
-    if (!scanPayModalOpen) {
-      stopQrCamera();
-      setCameraError('');
-      setScannedPayeeInfo('');
-      return;
-    }
-    startQrCamera();
-    return () => {
-      stopQrCamera();
-    };
-  }, [scanPayModalOpen, startQrCamera, stopQrCamera]);
-
-  // Live QR BarcodeDetector loop while camera is active
-  useEffect(() => {
-    if (!scanPayModalOpen || !cameraActive) return;
-    if (typeof window === 'undefined' || !('BarcodeDetector' in window)) return;
-
-    let detector;
-    try {
-      detector = new window.BarcodeDetector({ formats: ['qr_code'] });
-    } catch {
-      return;
-    }
-
-    const timer = setInterval(async () => {
-      if (!qrVideoRef.current || qrVideoRef.current.readyState < 2) return;
-      try {
-        const codes = await detector.detect(qrVideoRef.current);
-        if (codes && codes.length > 0 && codes[0].rawValue) {
-          parseScannedQrValue(codes[0].rawValue);
-        }
-      } catch { }
-    }, 400);
-
-    return () => clearInterval(timer);
-  }, [scanPayModalOpen, cameraActive, parseScannedQrValue]);
-
-  const handleToggleTorch = async () => {
-    const track = qrStreamRef.current?.getVideoTracks?.()[0];
-    if (!track) {
-      showToast('Start camera first to toggle torch.');
-      return;
-    }
-    const caps = typeof track.getCapabilities === 'function' ? track.getCapabilities() : {};
-    if (!caps?.torch) {
-      showToast('Torch/flashlight is not supported on this camera.');
-      return;
-    }
-    try {
-      const next = !torchOn;
-      await track.applyConstraints({ advanced: [{ torch: next }] });
-      setTorchOn(next);
-    } catch {
-      showToast('Could not toggle camera torch.');
-    }
+  // Global custom event dispatchers for Scan & Pay and My QR (handled in DashboardLayout)
+  const openGlobalQrScanner = (openManual = false) => {
+    window.dispatchEvent(new CustomEvent('open-qr-scanner', { detail: { openManual } }));
   };
-
-  const handleUploadQrImage = async (e) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
-    if (typeof window !== 'undefined' && 'BarcodeDetector' in window) {
-      try {
-        const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
-        const bitmap = await createImageBitmap(file);
-        const codes = await detector.detect(bitmap);
-        if (codes && codes.length > 0 && codes[0].rawValue) {
-          parseScannedQrValue(codes[0].rawValue);
-          return;
-        }
-        showToast('No QR code detected in the selected image.');
-        return;
-      } catch { }
-    }
-    showToast('QR image loaded. Enter UPI ID below if auto-decode is unavailable.');
+  const openGlobalMyQr = (initialSlide = 0) => {
+    window.dispatchEvent(new CustomEvent('open-my-qr', { detail: { initialSlide } }));
   };
 
   // SIP Simulator interactive state
@@ -302,25 +130,9 @@ const CustomerDashboardOverview = () => {
     }, 2800);
   };
 
-  // Global custom event listeners (from DashboardLayout header and mobile bottom nav)
-  useEffect(() => {
-    const handleOpenScanner = () => setScanPayModalOpen(true);
-    const handleOpenMyQr = () => setQrModalOpen(true);
-
-    window.addEventListener('open-qr-scanner', handleOpenScanner);
-    window.addEventListener('open-my-qr', handleOpenMyQr);
-
-    return () => {
-      window.removeEventListener('open-qr-scanner', handleOpenScanner);
-      window.removeEventListener('open-my-qr', handleOpenMyQr);
-    };
-  }, []);
-
   // Lock body scroll when any modal is open
   useEffect(() => {
     const hasActiveModal = Boolean(
-      qrModalOpen ||
-      scanPayModalOpen ||
       checkBalanceModalOpen ||
       addMoneyModalOpen ||
       sipModalOpen ||
@@ -335,14 +147,12 @@ const CustomerDashboardOverview = () => {
     return () => {
       document.body.style.overflow = '';
     };
-  }, [qrModalOpen, scanPayModalOpen, checkBalanceModalOpen, addMoneyModalOpen, sipModalOpen, onboardingModalOpen, infoModal]);
+  }, [checkBalanceModalOpen, addMoneyModalOpen, sipModalOpen, onboardingModalOpen, infoModal]);
 
   // Handle Escape key to close modals
   useEffect(() => {
     const handleKeyDown = (e) => {
       if (e.key === 'Escape') {
-        setQrModalOpen(false);
-        setScanPayModalOpen(false);
         setCheckBalanceModalOpen(false);
         setAddMoneyModalOpen(false);
         setSipModalOpen(false);
@@ -640,7 +450,7 @@ const CustomerDashboardOverview = () => {
       {/* ========================================================= */}
       <PromoCarousel
         onNavigate={(path) => navigate(path)}
-        onOpenScanQr={() => setScanPayModalOpen(true)}
+        onOpenScanQr={() => openGlobalQrScanner(false)}
       />
 
       {/* ========================================================= */}
@@ -715,10 +525,7 @@ const CustomerDashboardOverview = () => {
           {/* 1. To Mobile Number */}
           <button
             type="button"
-            onClick={() => {
-              setScanUpiInput('');
-              setScanPayModalOpen(true);
-            }}
+            onClick={() => openGlobalQrScanner(true)}
             className="money-transfer-circle-card"
             title="Transfer to 10-digit mobile number or UPI ID"
           >
@@ -1555,7 +1362,7 @@ const CustomerDashboardOverview = () => {
                 </div>
               </div>
               <button
-                onClick={() => setQrModalOpen(true)}
+                onClick={() => openGlobalMyQr(0)}
                 style={{ background: 'transparent', border: 'none', color: '#00E599', fontSize: '12px', fontWeight: '700', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px' }}
               >
                 <QrCodeIcon size={14} />
@@ -1636,7 +1443,7 @@ const CustomerDashboardOverview = () => {
             { id: 'virtual_account', title: 'Virtual Account', desc: 'E-Collection & UTR Credit', icon: LandmarkIcon, path: '/app/virtual-account', color: '#10B981' },
             { id: 'challan', title: 'Traffic Challan', desc: 'Vehicle RC & Fine Pay', icon: ReceiptIcon, path: '/app/challan', color: '#F59E0B' },
             { id: 'digigold', title: 'Digital Gold', desc: 'Buy & Sell 24K Gold', icon: SparklesIcon, path: '/app/digigold', color: '#EAB308' },
-            { id: 'verification', title: 'KYC Verify', desc: 'PAN, Bank, UPI, GSTIN', icon: ShieldCheckIcon, path: '/app/verification', color: '#06B6D4' },
+            { id: 'kyc', title: 'KYC Verification', desc: 'PAN, Aadhaar, Bank & Compliance KYC', icon: ShieldCheckIcon, path: '/app/kyc', color: '#06B6D4' },
             { id: 'refunds', title: 'Refund & Disputes', desc: 'Track payment inquiries', icon: ShieldCheckIcon, path: '/app/disputes', color: '#FB7185' },
             { id: 'profile', title: 'Profile & KYC', desc: 'Security, limits and settings', icon: UserIcon, path: '/app/profile', color: '#94A3B8' }
           ].map((srv) => {
@@ -2059,330 +1866,6 @@ const CustomerDashboardOverview = () => {
             </div>
           </div>
         </div>
-      )}
-
-      {/* ========================================================= */}
-      {/* MODAL 2: PHONEPE-STYLE SLIDING MY QR MODAL (BANK & WALLET)*/}
-      {/* ========================================================= */}
-      {qrModalOpen && createPortal(
-        <div
-          className="admin-land-modal-overlay"
-          style={{ position: 'fixed', inset: 0, zIndex: 10000 }}
-          onClick={() => setQrModalOpen(false)}
-          role="dialog"
-          aria-modal="true"
-        >
-          <div
-            className="admin-land-modal-container"
-            style={{
-              maxWidth: '410px',
-              width: 'min(410px, calc(100vw - 24px))',
-              padding: '18px 18px 20px',
-              background: '#081426',
-              border: '1px solid #17385D',
-              borderRadius: '18px'
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Modal Header */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <QrCodeIcon size={18} style={{ color: '#00D5FF' }} />
-                <span style={{ fontSize: '16px', fontWeight: '800', color: '#FFFFFF', letterSpacing: '-0.2px' }}>
-                  My QR Codes
-                </span>
-                <span style={{ fontSize: '10px', fontWeight: '700', color: '#00D5FF', background: 'rgba(0, 213, 255, 0.12)', border: '1px solid rgba(0, 213, 255, 0.3)', padding: '2px 7px', borderRadius: '999px' }}>
-                  DEMO
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setQrModalOpen(false)}
-                className="admin-land-modal-close-btn"
-                title="Close"
-              >
-                <XIcon size={16} />
-              </button>
-            </div>
-
-            {/* Quick Toggle Pills (Bank QR vs Wallet QR) */}
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px', background: '#050D1B', padding: '4px', borderRadius: '10px', border: '1px solid #17385D', marginBottom: '14px' }}>
-              <button
-                type="button"
-                onClick={() => setActiveQrSlide(0)}
-                style={{
-                  padding: '7px 8px',
-                  borderRadius: '8px',
-                  border: 'none',
-                  background: activeQrSlide === 0 ? 'linear-gradient(135deg, #087BFF, #00A8FF)' : 'transparent',
-                  color: activeQrSlide === 0 ? '#FFFFFF' : '#A9BDD7',
-                  fontSize: '12px',
-                  fontWeight: '700',
-                  cursor: 'pointer'
-                }}
-              >
-                Bank Account QR
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveQrSlide(1)}
-                style={{
-                  padding: '7px 8px',
-                  borderRadius: '8px',
-                  border: 'none',
-                  background: activeQrSlide === 1 ? 'linear-gradient(135deg, #059669, #00E599)' : 'transparent',
-                  color: activeQrSlide === 1 ? '#050D1B' : '#A9BDD7',
-                  fontSize: '12px',
-                  fontWeight: '700',
-                  cursor: 'pointer'
-                }}
-              >
-                ApnaPay Wallet QR
-              </button>
-            </div>
-
-            {/* Sliding QR Carousel Viewport */}
-            <div
-              style={{ position: 'relative', overflow: 'hidden', borderRadius: '16px' }}
-              onTouchStart={(e) => setQrTouchStartX(e.touches[0].clientX)}
-              onTouchEnd={(e) => {
-                if (qrTouchStartX === null) return;
-                const diff = qrTouchStartX - e.changedTouches[0].clientX;
-                if (diff > 40 && activeQrSlide < 1) setActiveQrSlide(1);
-                if (diff < -40 && activeQrSlide > 0) setActiveQrSlide(0);
-                setQrTouchStartX(null);
-              }}
-            >
-              <div
-                style={{
-                  display: 'flex',
-                  transform: `translateX(-${activeQrSlide * 100}%)`,
-                  transition: 'transform 0.32s cubic-bezier(0.22, 1, 0.36, 1)'
-                }}
-              >
-                {/* SLIDE 1: BANK ACCOUNT UPI QR */}
-                <div style={{ minWidth: '100%', padding: '16px 14px', background: '#0B1B32', border: '1px solid #17385D', borderRadius: '16px', textAlign: 'center' }}>
-                  <div style={{ background: '#FFFFFF', borderRadius: '16px', padding: '14px', width: '212px', height: '212px', margin: '0 auto 14px', display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative', boxShadow: '0 8px 24px rgba(0, 0, 0, 0.45)' }}>
-                    <svg viewBox="0 0 100 100" width="184" height="184" aria-label="Bank UPI QR Code">
-                      <rect width="100" height="100" fill="#FFFFFF" />
-                      {/* Finder patterns */}
-                      <rect x="4" y="4" width="24" height="24" rx="3" fill="#050D1B" />
-                      <rect x="8" y="8" width="16" height="16" rx="2" fill="#FFFFFF" />
-                      <rect x="12" y="12" width="8" height="8" rx="1" fill="#050D1B" />
-                      <rect x="72" y="4" width="24" height="24" rx="3" fill="#050D1B" />
-                      <rect x="76" y="8" width="16" height="16" rx="2" fill="#FFFFFF" />
-                      <rect x="80" y="12" width="8" height="8" rx="1" fill="#050D1B" />
-                      <rect x="4" y="72" width="24" height="24" rx="3" fill="#050D1B" />
-                      <rect x="8" y="76" width="16" height="16" rx="2" fill="#FFFFFF" />
-                      <rect x="12" y="80" width="8" height="8" rx="1" fill="#050D1B" />
-                      {/* Dense QR data modules */}
-                      <path fill="#050D1B" d="M34 6h6v6h-6zM44 6h4v10h-4zM52 6h6v6h-6zM62 6h4v6h-4zM34 16h6v4h-6zM54 16h10v4h-10zM34 24h10v4h-10zM50 24h4v8h-4zM60 24h6v4h-6zM6 34h8v4H6zM18 34h10v4H18zM34 34h6v6h-6zM62 34h6v6h-6zM74 34h6v4h-6zM86 34h10v4H86zM8 44h6v6H8zM20 44h8v4h-8zM72 44h8v6h-8zM86 44h6v8h-6zM6 56h10v4H6zM22 56h6v6h-6zM74 56h10v4H74zM90 56h6v6h-6zM34 64h8v6h-8zM58 64h8v4h-8zM72 64h6v6h-6zM84 64h10v6H84zM34 74h4v10h-4zM44 74h8v4h-8zM58 74h6v10h-6zM72 74h8v8h-8zM86 74h10v4H86zM34 88h10v8H34zM50 86h6v10h-6zM68 88h8v8h-8zM82 86h12v10H82z" />
-                    </svg>
-                    {/* Center ApnaPay Badge */}
-                    <div style={{ position: 'absolute', width: '40px', height: '40px', borderRadius: '50%', background: '#050D1B', border: '3px solid #FFFFFF', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 2px 10px rgba(0,0,0,0.4)' }}>
-                      <span style={{ fontWeight: '900', fontSize: '18px', color: '#00D5FF' }}>A</span>
-                    </div>
-                  </div>
-
-                  {/* Bank Label Pill */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setQrModalOpen(false);
-                      navigate('/app/banks');
-                    }}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      background: '#071426',
-                      border: '1px solid #17385D',
-                      borderRadius: '999px',
-                      padding: '6px 14px',
-                      cursor: 'pointer',
-                      color: '#FFFFFF',
-                      fontSize: '13px',
-                      fontWeight: '700'
-                    }}
-                  >
-                    <LandmarkIcon size={14} style={{ color: '#00A8FF' }} />
-                    <span>{primaryBankName} - {primaryBankLast4}</span>
-                    <ChevronRightIcon size={14} style={{ color: '#A9BDD7' }} />
-                  </button>
-                </div>
-
-                {/* SLIDE 2: APNAPAY WALLET QR */}
-                <div style={{ minWidth: '100%', padding: '16px 14px', background: '#0B1B32', border: '1px solid #17385D', borderRadius: '16px', textAlign: 'center' }}>
-                  <div style={{ background: '#FFFFFF', borderRadius: '16px', padding: '14px', width: '212px', height: '212px', margin: '0 auto 14px', display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative', boxShadow: '0 8px 24px rgba(0, 0, 0, 0.45)' }}>
-                    <svg viewBox="0 0 100 100" width="184" height="184" aria-label="ApnaPay Wallet QR Code">
-                      <rect width="100" height="100" fill="#FFFFFF" />
-                      {/* Finder patterns */}
-                      <rect x="4" y="4" width="24" height="24" rx="3" fill="#050D1B" />
-                      <rect x="8" y="8" width="16" height="16" rx="2" fill="#FFFFFF" />
-                      <rect x="12" y="12" width="8" height="8" rx="1" fill="#050D1B" />
-                      <rect x="72" y="4" width="24" height="24" rx="3" fill="#050D1B" />
-                      <rect x="76" y="8" width="16" height="16" rx="2" fill="#FFFFFF" />
-                      <rect x="80" y="12" width="8" height="8" rx="1" fill="#050D1B" />
-                      <rect x="4" y="72" width="24" height="24" rx="3" fill="#050D1B" />
-                      <rect x="8" y="76" width="16" height="16" rx="2" fill="#FFFFFF" />
-                      <rect x="12" y="80" width="8" height="8" rx="1" fill="#050D1B" />
-                      {/* Distinct Wallet QR data modules */}
-                      <path fill="#050D1B" d="M36 6h8v4h-8zM48 6h6v8h-6zM58 6h8v6h-8zM34 14h6v8h-6zM44 18h10v4H44zM60 16h6v8h-6zM36 26h8v4h-8zM50 26h12v4H50zM6 34h10v6H6zM20 34h8v4h-8zM34 34h4v8h-4zM62 34h6v8h-6zM72 34h8v6h-8zM86 34h10v6H86zM10 44h8v8h-8zM22 46h6v4h-6zM74 44h6v8h-6zM86 46h8v6h-8zM6 56h8v6H6zM18 56h10v4H18zM72 56h10v6H72zM88 56h8v4h-8zM34 64h6v6h-6zM46 66h8v4h-8zM60 64h6v8h-6zM74 66h8v4h-8zM86 64h10v6H86zM34 74h10v4H34zM48 74h6v10h-6zM58 76h8v6h-8zM72 74h10v6H72zM88 74h8v10h-8zM34 84h8v12h-8zM48 88h12v8H48zM66 86h8v10h-8zM80 88h14v8H80z" />
-                    </svg>
-                    {/* Center ApnaPay Wallet Badge */}
-                    <div style={{ position: 'absolute', width: '40px', height: '40px', borderRadius: '50%', background: '#050D1B', border: '3px solid #FFFFFF', display: 'flex', alignItems: 'center', justifyContent: 'center', boxShadow: '0 2px 10px rgba(0,0,0,0.4)' }}>
-                      <span style={{ fontWeight: '900', fontSize: '18px', color: '#00E599' }}>A</span>
-                    </div>
-                  </div>
-
-                  {/* Wallet Label Pill */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setQrModalOpen(false);
-                      navigate('/app/wallet');
-                    }}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      background: '#071426',
-                      border: '1px solid rgba(0, 229, 153, 0.35)',
-                      borderRadius: '999px',
-                      padding: '6px 14px',
-                      cursor: 'pointer',
-                      color: '#FFFFFF',
-                      fontSize: '13px',
-                      fontWeight: '700'
-                    }}
-                  >
-                    <WalletIcon size={14} style={{ color: '#00E599' }} />
-                    <span>ApnaPay Wallet</span>
-                    <ChevronRightIcon size={14} style={{ color: '#00E599' }} />
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Slide Controls & Dot Indicators */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '14px', margin: '12px 0 8px' }}>
-              <button
-                type="button"
-                onClick={() => setActiveQrSlide(0)}
-                disabled={activeQrSlide === 0}
-                style={{ background: 'transparent', border: 'none', color: activeQrSlide === 0 ? '#334155' : '#00D5FF', cursor: activeQrSlide === 0 ? 'default' : 'pointer', padding: '2px', display: 'flex' }}
-                aria-label="Previous QR"
-              >
-                <ArrowLeftIcon size={15} />
-              </button>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                {[0, 1].map((idx) => (
-                  <button
-                    key={idx}
-                    type="button"
-                    onClick={() => setActiveQrSlide(idx)}
-                    aria-label={idx === 0 ? 'Bank Account QR' : 'Wallet QR'}
-                    style={{
-                      width: activeQrSlide === idx ? '18px' : '7px',
-                      height: '7px',
-                      borderRadius: '999px',
-                      border: 'none',
-                      padding: 0,
-                      cursor: 'pointer',
-                      transition: 'all 0.2s ease',
-                      background: activeQrSlide === idx ? '#00D5FF' : '#214C7C'
-                    }}
-                  />
-                ))}
-              </div>
-              <button
-                type="button"
-                onClick={() => setActiveQrSlide(1)}
-                disabled={activeQrSlide === 1}
-                style={{ background: 'transparent', border: 'none', color: activeQrSlide === 1 ? '#334155' : '#00D5FF', cursor: activeQrSlide === 1 ? 'default' : 'pointer', padding: '2px', display: 'flex' }}
-                aria-label="Next QR"
-              >
-                <ArrowRightIcon size={15} />
-              </button>
-            </div>
-
-            {/* Active UPI / Wallet ID Row with Copy Icon */}
-            <div className="phonepe-qr-vpa-row" style={{ marginBottom: '14px' }}>
-              <span style={{ fontSize: '12px', color: '#A9BDD7' }}>
-                {activeQrSlide === 0 ? 'UPI ID:' : 'Wallet ID:'}
-              </span>
-              <span style={{ fontSize: '12.5px', fontWeight: '700', color: activeQrSlide === 0 ? '#00D5FF' : '#00E599', fontFamily: 'monospace' }}>
-                {activeQrSlide === 0 ? primaryUpi : walletQrId}
-              </span>
-              <button
-                type="button"
-                onClick={() => handleCopyUpi(activeQrSlide === 0 ? primaryUpi : walletQrId)}
-                style={{ background: 'transparent', border: 'none', color: '#00E599', cursor: 'pointer', padding: '2px', display: 'flex' }}
-                title="Copy ID"
-              >
-                {copiedUpi ? <CheckIcon size={15} /> : <CopyIcon size={15} />}
-              </button>
-            </div>
-
-            {/* Two Action Buttons: Download and Share */}
-            <div className="phonepe-qr-buttons-row">
-              <button
-                type="button"
-                onClick={() => {
-                  showToast(`${activeQrSlide === 0 ? 'Bank UPI' : 'ApnaPay Wallet'} QR Code saved!`);
-                }}
-                className="auth-button secondary"
-                style={{
-                  height: '40px',
-                  borderRadius: '10px',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '8px',
-                  margin: 0,
-                  fontSize: '13px',
-                  fontWeight: '700'
-                }}
-              >
-                <DownloadIcon size={15} />
-                <span>Download</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const targetId = activeQrSlide === 0 ? primaryUpi : walletQrId;
-                  if (navigator.share) {
-                    navigator.share({
-                      title: 'My ApnaPay QR',
-                      text: `Pay me via ApnaPay: ${targetId}`,
-                      url: window.location.href
-                    }).catch(() => {});
-                  } else {
-                    handleCopyUpi(targetId);
-                    showToast('QR payment ID copied to share!');
-                  }
-                }}
-                className="auth-button secondary"
-                style={{
-                  height: '40px',
-                  borderRadius: '10px',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '8px',
-                  margin: 0,
-                  fontSize: '13px',
-                  fontWeight: '700'
-                }}
-              >
-                <ShareIcon size={15} />
-                <span>Share</span>
-              </button>
-            </div>
-          </div>
-        </div>,
-        document.body
       )}
 
       {/* ========================================================= */}
@@ -2886,277 +2369,6 @@ const CustomerDashboardOverview = () => {
                   </div>
                 </div>
               )}
-            </div>
-          </div>
-        </div>,
-        document.body
-      )}
-
-      {/* ========================================================= */}
-      {/* MODAL 4: SCAN & PAY / LIVE CAMERA QR SCANNER              */}
-      {/* ========================================================= */}
-      {scanPayModalOpen && createPortal(
-        <div
-          className="admin-land-modal-overlay"
-          style={{ position: 'fixed', inset: 0, zIndex: 10000 }}
-          onClick={() => setScanPayModalOpen(false)}
-          role="dialog"
-          aria-modal="true"
-        >
-          <div
-            className="admin-land-modal-container"
-            style={{ maxWidth: '430px', width: 'min(430px, calc(100vw - 24px))' }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="admin-land-modal-header">
-              <div className="admin-land-modal-header-title">
-                <button
-                  type="button"
-                  onClick={() => setScanPayModalOpen(false)}
-                  className="modal-corner-back-btn"
-                  title="Back"
-                  aria-label="Back"
-                >
-                  <ArrowLeftIcon size={18} />
-                </button>
-                <QrCodeIcon size={20} style={{ color: '#00A8FF' }} />
-                <div>
-                  <h3 style={{ fontSize: '15.5px', fontWeight: '800', color: '#FFFFFF', margin: 0 }}>
-                    Scan any QR
-                  </h3>
-                  <div style={{ fontSize: '11px', color: '#A9BDD7' }}>
-                    PhonePe • Google Pay • BHIM • Paytm
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setScanPayModalOpen(false)}
-                className="admin-land-modal-close-btn"
-                title="Close"
-              >
-                <XIcon size={16} />
-              </button>
-            </div>
-
-            <div className="admin-land-modal-body">
-              {/* Live Camera Viewfinder */}
-              <div
-                style={{
-                  width: '100%',
-                  height: '220px',
-                  background: '#040B16',
-                  border: '1px solid #1E3A5F',
-                  borderRadius: '16px',
-                  position: 'relative',
-                  overflow: 'hidden',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  boxShadow: 'inset 0 0 24px rgba(0, 168, 255, 0.16)'
-                }}
-              >
-                <video
-                  ref={qrVideoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  onLoadedMetadata={() => qrVideoRef.current?.play().catch(() => {})}
-                  style={{
-                    position: 'absolute',
-                    inset: 0,
-                    width: '100%',
-                    height: '100%',
-                    objectFit: 'cover',
-                    opacity: cameraActive ? 1 : 0,
-                    transition: 'opacity 0.2s ease'
-                  }}
-                />
-
-                {/* Corner Scanner Brackets */}
-                <div style={{ position: 'absolute', top: '18px', left: '18px', width: '26px', height: '26px', borderTop: '3px solid #00D5FF', borderLeft: '3px solid #00D5FF', borderTopLeftRadius: '6px', zIndex: 2 }} />
-                <div style={{ position: 'absolute', top: '18px', right: '18px', width: '26px', height: '26px', borderTop: '3px solid #00D5FF', borderRight: '3px solid #00D5FF', borderTopRightRadius: '6px', zIndex: 2 }} />
-                <div style={{ position: 'absolute', bottom: '18px', left: '18px', width: '26px', height: '26px', borderBottom: '3px solid #00D5FF', borderLeft: '3px solid #00D5FF', borderBottomLeftRadius: '6px', zIndex: 2 }} />
-                <div style={{ position: 'absolute', bottom: '18px', right: '18px', width: '26px', height: '26px', borderBottom: '3px solid #00D5FF', borderRight: '3px solid #00D5FF', borderBottomRightRadius: '6px', zIndex: 2 }} />
-
-                {!cameraActive && (
-                  <div style={{ position: 'relative', zIndex: 3, textAlign: 'center', padding: '0 20px' }}>
-                    <QrCodeIcon size={42} style={{ color: 'rgba(0, 213, 255, 0.5)', marginBottom: '8px' }} />
-                    <div style={{ fontSize: '12.5px', fontWeight: '700', color: '#FFFFFF' }}>
-                      {cameraError ? 'Camera Unavailable' : 'Starting Camera...'}
-                    </div>
-                    <div style={{ fontSize: '11px', color: '#A9BDD7', marginTop: '4px', lineHeight: '1.35' }}>
-                      {cameraError || 'Allow camera permission to scan any UPI QR code'}
-                    </div>
-                    {cameraError && (
-                      <button
-                        type="button"
-                        onClick={startQrCamera}
-                        style={{
-                          marginTop: '10px',
-                          padding: '5px 12px',
-                          borderRadius: '999px',
-                          border: '1px solid #00D5FF',
-                          background: 'rgba(0, 213, 255, 0.14)',
-                          color: '#00D5FF',
-                          fontSize: '11.5px',
-                          fontWeight: '700',
-                          cursor: 'pointer'
-                        }}
-                      >
-                        Retry Camera
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {scannedPayeeInfo && (
-                  <div style={{ position: 'absolute', bottom: '10px', left: '50%', transform: 'translateX(-50%)', zIndex: 4, background: 'rgba(5, 13, 27, 0.9)', border: '1px solid #00E599', color: '#00E599', padding: '4px 10px', borderRadius: '999px', fontSize: '11px', fontWeight: '700', whiteSpace: 'nowrap' }}>
-                    Detected: {scannedPayeeInfo}
-                  </div>
-                )}
-              </div>
-
-              {/* PhonePe-style Upload QR & Torch Action Buttons */}
-              <input
-                ref={qrFileInputRef}
-                type="file"
-                accept="image/*"
-                style={{ display: 'none' }}
-                onChange={handleUploadQrImage}
-              />
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '28px', marginTop: '14px' }}>
-                <button
-                  type="button"
-                  onClick={() => qrFileInputRef.current?.click()}
-                  style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px', background: 'transparent', border: 'none', cursor: 'pointer', color: '#FFFFFF' }}
-                >
-                  <div style={{ width: '44px', height: '44px', borderRadius: '50%', background: '#0B1B32', border: '1px solid #1E3A5F', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#00D5FF' }}>
-                    <UploadIcon size={18} />
-                  </div>
-                  <span style={{ fontSize: '11.5px', fontWeight: '600', color: '#A9BDD7' }}>Upload QR</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleToggleTorch}
-                  style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px', background: 'transparent', border: 'none', cursor: 'pointer', color: '#FFFFFF' }}
-                >
-                  <div style={{ width: '44px', height: '44px', borderRadius: '50%', background: torchOn ? 'rgba(245, 158, 11, 0.2)' : '#0B1B32', border: `1px solid ${torchOn ? '#F59E0B' : '#1E3A5F'}`, display: 'flex', alignItems: 'center', justifyContent: 'center', color: torchOn ? '#F59E0B' : '#00D5FF' }}>
-                    <FlashlightIcon size={18} />
-                  </div>
-                  <span style={{ fontSize: '11.5px', fontWeight: '600', color: torchOn ? '#F59E0B' : '#A9BDD7' }}>Torch</span>
-                </button>
-              </div>
-
-              {/* Manual Input Fallback */}
-              <div style={{ marginTop: '14px', background: '#071426', border: '1px solid #17385D', borderRadius: '10px', padding: '12px' }}>
-                <label style={{ fontSize: '12px', color: '#A9BDD7', fontWeight: '600', display: 'block', marginBottom: '6px' }}>
-                  Or enter 10-Digit Mobile / UPI ID
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g. 9876543210 or merchant@apnapay"
-                  value={scanUpiInput}
-                  onChange={(e) => setScanUpiInput(e.target.value)}
-                  style={{
-                    width: '100%',
-                    height: '40px',
-                    background: '#0B1B32',
-                    border: '1px solid #1E3A5F',
-                    borderRadius: '8px',
-                    padding: '0 12px',
-                    color: '#FFFFFF',
-                    fontSize: '13px',
-                    outline: 'none',
-                    boxSizing: 'border-box'
-                  }}
-                />
-              </div>
-
-              {/* Quick Amount Presets + Custom Amount */}
-              <div style={{ marginTop: '12px' }}>
-                <label style={{ fontSize: '12px', color: '#A9BDD7', fontWeight: '600', display: 'block', marginBottom: '6px' }}>
-                  Transfer Amount (₹)
-                </label>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '8px', marginBottom: '8px' }}>
-                  {['100', '250', '500', '1000'].map((amt) => (
-                    <button
-                      key={amt}
-                      type="button"
-                      onClick={() => setQuickAmount(amt)}
-                      style={{
-                        padding: '8px 0',
-                        borderRadius: '8px',
-                        border: quickAmount === amt ? '1px solid #00A8FF' : '1px solid #17385D',
-                        background: quickAmount === amt ? 'rgba(0, 168, 255, 0.15)' : '#071426',
-                        color: quickAmount === amt ? '#00A8FF' : '#FFFFFF',
-                        fontWeight: '700',
-                        fontSize: '13px',
-                        cursor: 'pointer'
-                      }}
-                    >
-                      ₹{amt}
-                    </button>
-                  ))}
-                </div>
-                <input
-                  type="number"
-                  min="1"
-                  max="100000"
-                  placeholder="Or enter custom amount (₹)"
-                  value={quickAmount}
-                  onChange={(e) => setQuickAmount(e.target.value)}
-                  style={{
-                    width: '100%',
-                    height: '38px',
-                    background: '#0B1B32',
-                    border: '1px solid #1E3A5F',
-                    borderRadius: '8px',
-                    padding: '0 12px',
-                    color: '#FFFFFF',
-                    fontSize: '13px',
-                    fontWeight: '700',
-                    outline: 'none',
-                    boxSizing: 'border-box'
-                  }}
-                />
-              </div>
-            </div>
-
-            <div className="admin-land-modal-footer">
-              <button
-                type="button"
-                onClick={() => setScanPayModalOpen(false)}
-                className="auth-button secondary"
-                style={{ width: 'auto', padding: '0 16px', height: '38px', fontSize: '13px', margin: 0 }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const cleanedPayee = scanUpiInput.trim();
-                  const amtNum = parseFloat(quickAmount);
-                  if (!cleanedPayee) {
-                    setCameraError('Please enter a 10-digit mobile number or UPI ID.');
-                    return;
-                  }
-                  if (!amtNum || Number.isNaN(amtNum) || amtNum < 1) {
-                    setCameraError('Please enter a valid transfer amount (minimum ₹1).');
-                    return;
-                  }
-                  setScanPayModalOpen(false);
-                  navigate('/app/transfers', {
-                    state: { payee: cleanedPayee, amount: String(amtNum) }
-                  });
-                }}
-                className="auth-button"
-                style={{ width: 'auto', padding: '0 20px', height: '38px', fontSize: '13px', margin: 0 }}
-              >
-                Proceed to Pay ₹{quickAmount || 0} →
-              </button>
             </div>
           </div>
         </div>,

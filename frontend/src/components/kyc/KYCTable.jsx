@@ -111,6 +111,13 @@ export default function KYCTable({ onViewDetails }) {
         </span>
       );
     }
+    if (s === "failed") {
+      return (
+        <span className="badge-pill rejected">
+          <AlertTriangle size={12} /> FAILED
+        </span>
+      );
+    }
     if (s === "under_review" || s === "resubmission_requested") {
       return (
         <span className="badge-pill" style={{ background: "#2e124d", color: "#c084fc", border: "1px solid #581c87" }}>
@@ -190,6 +197,7 @@ export default function KYCTable({ onViewDetails }) {
             { id: "pending", label: "Pending" },
             { id: "verified", label: "Verified" },
             { id: "rejected", label: "Rejected" },
+            { id: "failed", label: "Failed" },
             { id: "under_review", label: "Under Review" }
           ].map((item) => (
             <button
@@ -434,7 +442,7 @@ export default function KYCTable({ onViewDetails }) {
               applications.map((app) => (
                 <tr key={app.id}>
                   <td>
-                    <strong style={{ color: "#e2ecff" }}>#KYC-{app.id}</strong>
+                    <strong style={{ color: "#e2ecff" }}>{app.application_ref_id || `#KYC-${app.id}`}</strong>
                   </td>
                   <td>
                     <code style={{ color: "#38bdf8", fontSize: "12px" }}>#USR-{app.user_id}</code>

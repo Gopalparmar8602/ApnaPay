@@ -1,6 +1,8 @@
 const db = require("../config/db");
 const QRCode = require("qrcode");
 const { randomUUID } = require("crypto");
+const zuelpayService = require("../services/zuelpayService");
+const razorpayService = require("../services/razorpayService");
 
 // Demo user ID for testing without auth
 const DEMO_USER_ID = 1;
@@ -42,7 +44,7 @@ async function ensureQrSchema() {
             console.log("[Auto-Migration] Adding 'public_id' to qr_codes...");
             try {
                 await db.execute("ALTER TABLE qr_codes ADD COLUMN public_id CHAR(36) NULL UNIQUE AFTER user_id");
-            } catch (_) {}
+            } catch (_) { }
         }
 
         // Add qr_reference if missing
@@ -50,7 +52,7 @@ async function ensureQrSchema() {
             console.log("[Auto-Migration] Adding 'qr_reference' to qr_codes...");
             try {
                 await db.execute("ALTER TABLE qr_codes ADD COLUMN qr_reference VARCHAR(80) NULL UNIQUE AFTER user_id");
-            } catch (_) {}
+            } catch (_) { }
         }
 
         // Add qr_type if missing
@@ -58,7 +60,7 @@ async function ensureQrSchema() {
             console.log("[Auto-Migration] Adding 'qr_type' to qr_codes...");
             try {
                 await db.execute("ALTER TABLE qr_codes ADD COLUMN qr_type ENUM('static', 'dynamic') NOT NULL DEFAULT 'static'");
-            } catch (_) {}
+            } catch (_) { }
         }
 
         // Add fixed_amount if missing
@@ -66,7 +68,7 @@ async function ensureQrSchema() {
             console.log("[Auto-Migration] Adding 'fixed_amount' to qr_codes...");
             try {
                 await db.execute("ALTER TABLE qr_codes ADD COLUMN fixed_amount DECIMAL(12,2) NULL");
-            } catch (_) {}
+            } catch (_) { }
         }
 
         // Add purpose if missing
@@ -74,7 +76,7 @@ async function ensureQrSchema() {
             console.log("[Auto-Migration] Adding 'purpose' to qr_codes...");
             try {
                 await db.execute("ALTER TABLE qr_codes ADD COLUMN purpose VARCHAR(255) NULL");
-            } catch (_) {}
+            } catch (_) { }
         }
 
         // Add status if missing
@@ -82,7 +84,7 @@ async function ensureQrSchema() {
             console.log("[Auto-Migration] Adding 'status' to qr_codes...");
             try {
                 await db.execute("ALTER TABLE qr_codes ADD COLUMN status VARCHAR(20) NOT NULL DEFAULT 'active'");
-            } catch (_) {}
+            } catch (_) { }
         }
 
         // 3. Fix any existing records where public_id = '' or duplicate empty strings
@@ -92,7 +94,7 @@ async function ensureQrSchema() {
                 SET public_id = UUID()
                 WHERE public_id = '' OR public_id IS NULL
             `);
-        } catch (_) {}
+        } catch (_) { }
 
         try {
             await db.execute(`
@@ -100,7 +102,7 @@ async function ensureQrSchema() {
                 SET qr_reference = public_id
                 WHERE (qr_reference = '' OR qr_reference IS NULL) AND public_id IS NOT NULL
             `);
-        } catch (_) {}
+        } catch (_) { }
 
         // 4. Ensure qr_payment_requests table exists
         await db.execute(`
@@ -178,7 +180,7 @@ exports.createQR = async (req, res) => {
                 if (users.length > 0) {
                     activeUserId = users[0].id;
                 }
-            } catch (_) {}
+            } catch (_) { }
         }
 
         const qrReference = randomUUID();
@@ -697,6 +699,457 @@ exports.cancelPaymentRequest = async (req, res) => {
             success: false,
             message: "Unable to cancel payment request",
             error: error.message
+        });
+    }
+};
+
+// =====================================
+// HELPER: Parse Scanned QR String Safely
+// =====================================
+function parseQrPayloadString(rawInput) {
+    const raw = String(rawInput || "").trim();
+    if (!raw) return null;
+
+    if (raw.toLowerCase().startsWith("upi://")) {
+        try {
+            const parsed = new URL(raw);
+            const pa = decodeURIComponent(parsed.searchParams.get("pa") || "").trim().toLowerCase();
+            const rawPn = parsed.searchParams.get("pn") || "";
+            const pn = decodeURIComponent(rawPn.replace(/\+/g, " ")).trim();
+            const amStr = parsed.searchParams.get("am") || "";
+            const parsedAm = amStr && Number.isFinite(parseFloat(amStr)) && parseFloat(amStr) > 0 ? Number(parseFloat(amStr).toFixed(2)) : null;
+            const rawTn = parsed.searchParams.get("tn") || "";
+            const tn = decodeURIComponent(rawTn.replace(/\+/g, " ")).trim();
+            return {
+                kind: "upi_uri",
+                recipient: pa,
+                embeddedName: pn || null,
+                amount: parsedAm,
+                note: tn || null,
+                raw
+            };
+        } catch (_) { }
+    }
+
+    // Match Razorpay Live QR / Payment Link URL (https://rzp.io/...) or plink_ / qr_ ID
+    if (/^https?:\/\/rzp\.io\//i.test(raw) || /^(plink|qr)_[A-Za-z0-9]+$/i.test(raw)) {
+        return {
+            kind: "razorpay_qr_link",
+            rzpUrl: raw,
+            raw
+        };
+    }
+
+    // Match ApnaPay QR Payment URL (/pay/<uuid>) or raw UUID
+    const uuidMatch = raw.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+    if (uuidMatch) {
+        return {
+            kind: "apnapay_qr_uuid",
+            qrRef: uuidMatch[1],
+            raw
+        };
+    }
+
+    // Match WLT-<id>
+    if (/^#?wlt-\d+$/i.test(raw)) {
+        return {
+            kind: "wallet_id",
+            recipient: raw.replace(/^#/, "").toUpperCase(),
+            raw
+        };
+    }
+
+    // Match UPI VPA inside arbitrary text or raw VPA
+    const vpaMatch = raw.match(/([a-z0-9._-]{2,}@[a-z0-9]{2,})/i);
+    if (vpaMatch) {
+        return {
+            kind: "upi_vpa",
+            recipient: vpaMatch[1].toLowerCase(),
+            raw
+        };
+    }
+
+    // Match 10-digit Indian mobile number
+    const digits = raw.replace(/\D/g, "");
+    const mobile = digits.length === 12 && digits.startsWith("91") ? digits.slice(2) : digits;
+    if (/^[6-9]\d{9}$/.test(mobile)) {
+        return {
+            kind: "mobile",
+            recipient: mobile,
+            raw
+        };
+    }
+
+    return null;
+}
+
+// =====================================
+// 7. GET AUTHENTICATED USER'S REAL MY QR CODES
+// GET /api/v1/qr/my-qr
+// =====================================
+exports.getMyQrCodes = async (req, res) => {
+    try {
+        await ensureQrSchema();
+        const userId = Number(req.user?.userId || req.user?.id);
+        if (!userId) {
+            return res.status(401).json({ success: false, message: "Authentication required." });
+        }
+
+        const [userRows] = await db.execute(
+            "SELECT id, full_name, phone, email FROM users WHERE id = ? LIMIT 1",
+            [userId]
+        );
+        if (!userRows.length) {
+            return res.status(404).json({ success: false, message: "User account not found." });
+        }
+        const user = userRows[0];
+        const ownerName = user.full_name || "ApnaPay User";
+        const phoneDigits = String(user.phone || "").replace(/\D/g, "").slice(-10);
+
+        const [upiRows] = await db.execute(
+            "SELECT upi_id, is_primary FROM upi_handles WHERE user_id = ? ORDER BY is_primary DESC, id ASC",
+            [userId]
+        ).catch(() => [[]]);
+
+        const [bankRows] = await db.execute(
+            "SELECT bank_name, masked_account_number, is_primary FROM bank_accounts WHERE user_id = ? ORDER BY is_primary DESC, id ASC LIMIT 1",
+            [userId]
+        ).catch(() => [[]]);
+
+        const [walletRows] = await db.execute(
+            "SELECT id, available_balance FROM wallets WHERE user_id = ? LIMIT 1",
+            [userId]
+        ).catch(() => [[]]);
+
+        const walletId = walletRows[0]?.id || null;
+        const primaryUpi = upiRows[0]?.upi_id || `${phoneDigits || `user${userId}`}@apnapay`;
+        const walletVpa = upiRows[1]?.upi_id || (phoneDigits ? `${phoneDigits}@apnapay` : (walletId ? `wallet${walletId}@apnapay` : primaryUpi));
+
+        const primaryBank = bankRows[0] || null;
+        const bankName = primaryBank?.bank_name || "ApnaPay Linked Bank";
+        const bankLast4 = primaryBank?.masked_account_number ? String(primaryBank.masked_account_number).slice(-4) : (phoneDigits.slice(-4) || "0000");
+
+        // Ensure persistent static QR row exists in MySQL for this user
+        let qrReference = null;
+        try {
+            const [existingQr] = await db.execute(
+                "SELECT id, public_id, qr_reference FROM qr_codes WHERE user_id = ? AND qr_type = 'static' AND status = 'active' ORDER BY id DESC LIMIT 1",
+                [userId]
+            );
+            if (existingQr.length > 0) {
+                qrReference = existingQr[0].qr_reference || existingQr[0].public_id;
+            } else {
+                qrReference = randomUUID();
+                await db.execute(
+                    "INSERT INTO qr_codes (user_id, public_id, qr_reference, qr_type, upi_id, purpose, status) VALUES (?, ?, ?, 'static', ?, ?, 'active')",
+                    [userId, qrReference, qrReference, primaryUpi, `${ownerName} Primary QR`]
+                );
+            }
+        } catch (_) {
+            qrReference = randomUUID();
+        }
+
+        const requestedAmt = parseFloat(req.query?.amount);
+        const amountParam = Number.isFinite(requestedAmt) && requestedAmt >= 1 ? `&am=${requestedAmt.toFixed(2)}` : "";
+
+        const bankQrUri = `upi://pay?pa=${encodeURIComponent(primaryUpi)}&pn=${encodeURIComponent(ownerName)}${amountParam}&cu=INR&tn=${encodeURIComponent("ApnaPay Bank UPI")}`;
+        const walletQrUri = `upi://pay?pa=${encodeURIComponent(walletVpa)}&pn=${encodeURIComponent(ownerName)}${amountParam}&cu=INR&tn=${encodeURIComponent("ApnaPay Wallet")}`;
+
+        const [bankQrDataUrl, walletQrDataUrl] = await Promise.all([
+            QRCode.toDataURL(bankQrUri, { width: 320, margin: 2, color: { dark: "#050D1B", light: "#FFFFFF" } }),
+            QRCode.toDataURL(walletQrUri, { width: 320, margin: 2, color: { dark: "#050D1B", light: "#FFFFFF" } })
+        ]);
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                userId,
+                ownerName,
+                mobile: user.phone || "",
+                bankUpiId: primaryUpi,
+                walletUpiId: walletVpa,
+                walletId,
+                bankName,
+                bankLast4,
+                qrReference,
+                bankQrUri,
+                walletQrUri,
+                bankQrDataUrl,
+                walletQrDataUrl
+            }
+        });
+    } catch (error) {
+        console.error("Get My QR Codes Error:", error);
+        return res.status(500).json({ success: false, message: "Unable to load My QR details." });
+    }
+};
+
+// =====================================
+// 8. RESOLVE ANY SCANNED QR PAYLOAD & VERIFY EXACT OWNER
+// POST /api/v1/qr/resolve
+// =====================================
+exports.resolveScannedQr = async (req, res) => {
+    try {
+        await ensureQrSchema();
+        const userId = Number(req.user?.userId || req.user?.id);
+        if (!userId) {
+            return res.status(401).json({ success: false, message: "Authentication required." });
+        }
+
+        const rawQr = String(req.body?.rawQr || "").trim();
+        const parsed = parseQrPayloadString(rawQr);
+        if (!parsed) {
+            return res.status(400).json({
+                success: false,
+                message: "Unrecognized QR format. Scan a valid BHIM UPI, PhonePe, GPay, Paytm, or ApnaPay QR."
+            });
+        }
+
+        let receiverUser = null;
+        let resolvedRecipient = parsed.recipient || "";
+        let resolvedName = parsed.embeddedName || null;
+        let resolvedAmount = parsed.amount || null;
+        let resolvedNote = parsed.note || null;
+        let qrType = parsed.kind;
+        let verificationSource = parsed.embeddedName ? "qr_embedded_name" : "identifier";
+
+        // 0. Razorpay Live QR / Payment Link lookup
+        if (parsed.kind === "razorpay_qr_link") {
+            const [rzpRows] = await db.execute(
+                `SELECT rq.*, u.id AS owner_id, u.full_name, u.phone
+                 FROM razorpay_qr_links rq
+                 JOIN users u ON rq.user_id = u.id
+                 WHERE rq.short_url = ? OR rq.razorpay_link_id = ?
+                 ORDER BY rq.id DESC LIMIT 1`,
+                [parsed.rzpUrl, parsed.rzpUrl]
+            ).catch(() => [[]]);
+            if (rzpRows.length) {
+                const rRow = rzpRows[0];
+                receiverUser = { id: rRow.owner_id, full_name: rRow.full_name, phone: rRow.phone };
+                resolvedName = rRow.owner_name || rRow.full_name;
+                resolvedAmount = rRow.amount ? Number(rRow.amount) : null;
+                resolvedRecipient = rRow.upi_id || String(rRow.phone || "").replace(/\D/g, "").slice(-10) || `WLT-${rRow.owner_id}`;
+                verificationSource = "razorpay_live_qr";
+            } else {
+                return res.status(404).json({
+                    success: false,
+                    message: "External Razorpay Payment Link scanned. Open in browser to complete payment: " + parsed.rzpUrl
+                });
+            }
+        }
+
+        // 1. ApnaPay QR UUID resolution
+        if (parsed.kind === "apnapay_qr_uuid") {
+            const [qrRows] = await db.execute(
+                `SELECT q.*, u.id AS owner_id, u.full_name, u.phone
+                 FROM qr_codes q
+                 JOIN users u ON q.user_id = u.id
+                 WHERE (q.qr_reference = ? OR q.public_id = ?) AND q.status = 'active'
+                 LIMIT 1`,
+                [parsed.qrRef, parsed.qrRef]
+            );
+            if (!qrRows.length) {
+                return res.status(404).json({ success: false, message: "ApnaPay QR code not found or inactive." });
+            }
+            const qrRow = qrRows[0];
+            receiverUser = { id: qrRow.owner_id, full_name: qrRow.full_name, phone: qrRow.phone };
+            resolvedName = qrRow.full_name;
+            resolvedAmount = qrRow.fixed_amount ? Number(qrRow.fixed_amount) : resolvedAmount;
+            resolvedNote = qrRow.purpose || resolvedNote;
+            verificationSource = "apnapay_qr_registry";
+
+            const [uhRows] = await db.execute(
+                "SELECT upi_id FROM upi_handles WHERE user_id = ? ORDER BY is_primary DESC, id ASC LIMIT 1",
+                [qrRow.owner_id]
+            ).catch(() => [[]]);
+            const phoneDigits = String(qrRow.phone || "").replace(/\D/g, "").slice(-10);
+            resolvedRecipient = qrRow.upi_id || uhRows[0]?.upi_id || phoneDigits || `WLT-${qrRow.owner_id}`;
+        }
+
+        // 2. Lookup internal ApnaPay user by WLT-ID / UPI VPA / Mobile
+        if (!receiverUser && resolvedRecipient) {
+            const cleanRec = resolvedRecipient.trim();
+            if (cleanRec.toUpperCase().startsWith("WLT-")) {
+                const wId = parseInt(cleanRec.replace(/\D/g, ""), 10);
+                if (wId) {
+                    const [rows] = await db.execute(
+                        `SELECT u.id, u.full_name, u.phone,
+                                (SELECT uh.upi_id FROM upi_handles uh WHERE uh.user_id = u.id ORDER BY uh.is_primary DESC LIMIT 1) AS upi_id
+                         FROM wallets w JOIN users u ON w.user_id = u.id WHERE w.id = ? LIMIT 1`,
+                        [wId]
+                    );
+                    if (rows.length) {
+                        receiverUser = rows[0];
+                        resolvedName = rows[0].full_name;
+                        resolvedRecipient = rows[0].upi_id || cleanRec;
+                        verificationSource = "apnapay_wallet_registry";
+                    }
+                }
+            } else if (cleanRec.includes("@")) {
+                const [rows] = await db.execute(
+                    `SELECT u.id, u.full_name, u.phone
+                     FROM upi_handles uh JOIN users u ON uh.user_id = u.id
+                     WHERE uh.upi_id = ? LIMIT 1`,
+                    [cleanRec.toLowerCase()]
+                );
+                if (rows.length) {
+                    receiverUser = rows[0];
+                    resolvedName = rows[0].full_name;
+                    verificationSource = "apnapay_upi_registry";
+                } else {
+                    // Check if phone@apnapay
+                    const localPart = cleanRec.split("@")[0].replace(/\D/g, "");
+                    if (localPart.length === 10 && cleanRec.endsWith("@apnapay")) {
+                        const [pRows] = await db.execute(
+                            'SELECT id, full_name, phone FROM users WHERE RIGHT(REPLACE(phone, " ", ""), 10) = ? LIMIT 1',
+                            [localPart]
+                        );
+                        if (pRows.length) {
+                            receiverUser = pRows[0];
+                            resolvedName = pRows[0].full_name;
+                            verificationSource = "apnapay_phone_vpa";
+                        }
+                    }
+                }
+            } else {
+                const digits = cleanRec.replace(/\D/g, "").slice(-10);
+                if (digits.length === 10) {
+                    const [rows] = await db.execute(
+                        'SELECT id, full_name, phone FROM users WHERE RIGHT(REPLACE(phone, " ", ""), 10) = ? LIMIT 1',
+                        [digits]
+                    );
+                    if (rows.length) {
+                        receiverUser = rows[0];
+                        resolvedName = rows[0].full_name;
+                        verificationSource = "apnapay_mobile_registry";
+                    }
+                }
+            }
+        }
+
+        // 3. External UPI QR without embedded name: try ZuelPay VPA Lookup if authorized
+        if (!receiverUser && !resolvedName && resolvedRecipient.includes("@") && typeof zuelpayService?.verifyUpiId === "function") {
+            try {
+                const upiRes = await Promise.race([
+                    zuelpayService.verifyUpiId({ upiId: resolvedRecipient }),
+                    new Promise((resolve) => setTimeout(() => resolve({ ok: false }), 4000))
+                ]);
+                if (upiRes?.ok && upiRes.data) {
+                    const bankName = upiRes.data.full_name || upiRes.data.name_at_bank || upiRes.data.account_holder_name || null;
+                    if (bankName) {
+                        resolvedName = String(bankName).trim();
+                        verificationSource = "npci_vpa_lookup";
+                    }
+                }
+            } catch (_) { }
+        }
+
+        if (!resolvedName && resolvedRecipient.includes("@")) {
+            // Readable fallback from handle prefix (never blank)
+            const handlePrefix = resolvedRecipient.split("@")[0].replace(/[._-]+/g, " ").trim();
+            resolvedName = handlePrefix ? handlePrefix.replace(/\b\w/g, (c) => c.toUpperCase()) : "Verified UPI Merchant";
+        } else if (!resolvedName && resolvedRecipient) {
+            resolvedName = `Mobile ${resolvedRecipient}`;
+        }
+
+        const selfQr = Boolean(receiverUser && Number(receiverUser.id) === userId);
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                valid: true,
+                recipient: resolvedRecipient,
+                ownerName: resolvedName,
+                upiId: resolvedRecipient.includes("@") ? resolvedRecipient : null,
+                mobile: receiverUser?.phone || (!resolvedRecipient.includes("@") && !resolvedRecipient.startsWith("WLT-") ? resolvedRecipient : null),
+                amount: resolvedAmount,
+                amountLocked: Boolean(resolvedAmount && parsed.kind === "apnapay_qr_uuid"),
+                note: resolvedNote,
+                qrType,
+                isRegisteredUser: Boolean(receiverUser),
+                selfQr,
+                verificationSource,
+                verifiedLabel: selfQr
+                    ? "This is your own QR Code"
+                    : receiverUser
+                        ? "Verified ApnaPay Recipient"
+                        : verificationSource === "npci_vpa_lookup"
+                            ? "Verified Banking UPI Name"
+                            : "UPI QR Payee"
+            }
+        });
+    } catch (error) {
+        console.error("Resolve Scanned QR Error:", error);
+        return res.status(500).json({ success: false, message: "Unable to resolve QR owner details." });
+    }
+};
+
+// =====================================
+// 9. GENERATE LIVE RAZORPAY UPI QR / PAYMENT LINK
+// POST /api/v1/qr/razorpay-qr
+// =====================================
+exports.createRazorpayReceiveQr = async (req, res) => {
+    try {
+        await ensureQrSchema();
+        const userId = Number(req.user?.userId || req.user?.id);
+        if (!userId) {
+            return res.status(401).json({ success: false, message: "Authentication required." });
+        }
+
+        const amountNum = parseFloat(req.body?.amount);
+        const amount = Number.isFinite(amountNum) && amountNum >= 1 ? Number(amountNum.toFixed(2)) : 1;
+        if (amount > 100000) {
+            return res.status(400).json({ success: false, message: "Maximum QR receive amount is ₹1,00,000." });
+        }
+
+        const [userRows] = await db.execute(
+            "SELECT id, full_name, phone, email FROM users WHERE id = ? LIMIT 1",
+            [userId]
+        );
+        if (!userRows.length) {
+            return res.status(404).json({ success: false, message: "User account not found." });
+        }
+        const user = userRows[0];
+        const ownerName = user.full_name || "ApnaPay User";
+        const phoneDigits = String(user.phone || "").replace(/\D/g, "").slice(-10);
+
+        const [upiRows] = await db.execute(
+            "SELECT upi_id FROM upi_handles WHERE user_id = ? ORDER BY is_primary DESC, id ASC LIMIT 1",
+            [userId]
+        ).catch(() => [[]]);
+        const upiId = String(req.body?.upiId || upiRows[0]?.upi_id || `${phoneDigits || `user${userId}`}@apnapay`).trim();
+
+        const rzpQr = await razorpayService.createUpiQrPaymentLink({
+            userId,
+            ownerName,
+            contact: phoneDigits,
+            email: user.email || "",
+            upiId,
+            amountInRupees: amount,
+            description: String(req.body?.description || `Pay ${ownerName} via ApnaPay`).trim()
+        });
+
+        const qrDataUrl = await QRCode.toDataURL(rzpQr.shortUrl, {
+            width: 340,
+            margin: 2,
+            color: { dark: "#050D1B", light: "#FFFFFF" }
+        });
+
+        return res.status(201).json({
+            success: true,
+            message: `Razorpay Live QR generated (${rzpQr.mode.toUpperCase()}). Scan from any phone camera or ApnaPay Scanner!`,
+            data: {
+                ...rzpQr,
+                ownerName,
+                upiId,
+                qrDataUrl
+            }
+        });
+    } catch (error) {
+        console.error("Create Razorpay Receive QR Error:", error);
+        return res.status(error.status || 500).json({
+            success: false,
+            message: error.message || "Unable to generate Razorpay Live QR."
         });
     }
 };

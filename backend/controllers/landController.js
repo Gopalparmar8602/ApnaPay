@@ -2,6 +2,31 @@ const crypto = require('crypto');
 const db = require('../config/db');
 const { verifyUserMpin } = require('../services/mpinService');
 const NotificationService = require('../services/notificationService');
+const razorpayService = require('../services/razorpayService');
+
+let landLiveSchemaReady = false;
+async function ensureLandLiveSchema() {
+    if (landLiveSchemaReady) return;
+    try {
+        const [cols] = await db.execute('SHOW COLUMNS FROM land_orders');
+        const names = cols.map((c) => c.Field);
+        if (!names.includes('payment_method')) {
+            await db.execute("ALTER TABLE land_orders ADD COLUMN payment_method VARCHAR(50) NULL DEFAULT 'offline_request' AFTER status");
+        }
+        if (!names.includes('razorpay_order_id')) {
+            await db.execute('ALTER TABLE land_orders ADD COLUMN razorpay_order_id VARCHAR(100) NULL AFTER payment_method');
+        }
+        if (!names.includes('razorpay_payment_id')) {
+            await db.execute('ALTER TABLE land_orders ADD COLUMN razorpay_payment_id VARCHAR(100) NULL AFTER razorpay_order_id');
+        }
+        if (!names.includes('notes')) {
+            await db.execute('ALTER TABLE land_orders ADD COLUMN notes VARCHAR(255) NULL AFTER razorpay_payment_id');
+        }
+        landLiveSchemaReady = true;
+    } catch (err) {
+        console.warn('[LandController] Live schema notice:', err.message);
+    }
+}
 
 // Helper: Format amount as Indian Rupee string
 const formatCurrency = (amount, currency = 'INR') => {
@@ -1083,6 +1108,7 @@ exports.completeExitRequest = async (req, res) => {
 // ==========================================
 exports.getOrderById = async (req, res) => {
     try {
+        await ensureLandLiveSchema();
         const userId = req.user?.userId;
         if (!userId) {
             return res.status(401).json({
@@ -1113,6 +1139,9 @@ exports.getOrderById = async (req, res) => {
                 o.price_per_unit,
                 o.total_amount,
                 o.status AS order_status,
+                o.payment_method,
+                o.razorpay_order_id,
+                o.razorpay_payment_id,
                 o.approved_by,
                 o.approved_at,
                 o.rejected_by,
@@ -1167,6 +1196,9 @@ exports.getOrderById = async (req, res) => {
                 totalAmount,
                 formattedTotalAmount: formatCurrency(totalAmount),
                 status: order.order_status,
+                paymentMethod: order.payment_method || null,
+                razorpayOrderId: order.razorpay_order_id || null,
+                razorpayPaymentId: order.razorpay_payment_id || null,
                 approvedBy: order.approved_by || null,
                 approvedAt: order.approved_at || null,
                 rejectedBy: order.rejected_by || null,
@@ -1416,6 +1448,7 @@ exports.getValuations = async (req, res) => {
 // ==========================================
 exports.getUserOrders = async (req, res) => {
     try {
+        await ensureLandLiveSchema();
         const userId = req.user?.userId;
         if (!userId) {
             return res.status(401).json({
@@ -1457,6 +1490,9 @@ exports.getUserOrders = async (req, res) => {
                 o.price_per_unit,
                 o.total_amount,
                 o.status,
+                o.payment_method,
+                o.razorpay_order_id,
+                o.razorpay_payment_id,
                 o.approved_by,
                 o.approved_at,
                 o.rejected_by,
@@ -1494,6 +1530,9 @@ exports.getUserOrders = async (req, res) => {
                 totalAmount: total,
                 formattedTotalAmount: formatCurrency(total),
                 status: String(o.status || 'pending').toLowerCase(),
+                paymentMethod: o.payment_method || null,
+                razorpayOrderId: o.razorpay_order_id || null,
+                razorpayPaymentId: o.razorpay_payment_id || null,
                 rejectionReason: o.rejection_reason || null,
                 approvedAt: o.approved_at || null,
                 rejectedAt: o.rejected_at || null,
@@ -1595,6 +1634,9 @@ exports.getAdminOrders = async (req, res) => {
                 o.price_per_unit,
                 o.total_amount,
                 o.status,
+                o.payment_method,
+                o.razorpay_order_id,
+                o.razorpay_payment_id,
                 o.approved_by,
                 o.approved_at,
                 o.rejected_by,
@@ -1712,6 +1754,9 @@ exports.getAdminOrderById = async (req, res) => {
                 o.price_per_unit,
                 o.total_amount,
                 o.status,
+                o.payment_method,
+                o.razorpay_order_id,
+                o.razorpay_payment_id,
                 o.approved_by,
                 o.approved_at,
                 o.rejected_by,
@@ -3239,6 +3284,401 @@ exports.completeExitRequest = async (req, res) => {
         return res.status(500).json({ success: false, message: 'Failed to complete exit request.' });
     } finally {
         conn.release();
+    }
+};
+
+// ==========================================
+// 14. POST /api/land/razorpay/create-order - Create Live Razorpay Order for Digital Land
+// ==========================================
+exports.createRazorpayLandOrder = async (req, res) => {
+    try {
+        await ensureLandLiveSchema();
+        const userId = req.user?.userId;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+
+        const rawProjectId = req.body?.projectId || req.body?.project_id;
+        const reqUnits = parseFloat(req.body?.units || req.body?.quantity);
+        const notes = req.body?.notes ? String(req.body.notes).trim().slice(0, 255) : '';
+
+        if (!rawProjectId || !/^\d+$/.test(String(rawProjectId))) {
+            return res.status(400).json({ success: false, message: 'Valid project ID is required.' });
+        }
+        if (!reqUnits || Number.isNaN(reqUnits) || reqUnits <= 0) {
+            return res.status(400).json({ success: false, message: 'Quantity must be greater than zero.' });
+        }
+
+        const [projects] = await db.execute(
+            `SELECT id, project_name, location, unit_name, price_per_unit, available_units, status
+             FROM land_projects
+             WHERE id = ?
+             LIMIT 1`,
+            [Number(rawProjectId)]
+        );
+        if (!projects.length) {
+            return res.status(404).json({ success: false, message: 'Land project not found.' });
+        }
+
+        const project = projects[0];
+        if (String(project.status).toLowerCase() !== 'active') {
+            return res.status(400).json({ success: false, message: `Project is not currently active (Status: ${project.status}).` });
+        }
+
+        const availableUnits = parseFloat(project.available_units) || 0;
+        if (reqUnits > availableUnits) {
+            return res.status(400).json({
+                success: false,
+                message: `Requested ${reqUnits} ${project.unit_name} exceeds available inventory (${availableUnits} ${project.unit_name}).`
+            });
+        }
+
+        const pricePerUnit = toDecimal(project.price_per_unit);
+        const totalAmount = toDecimal(reqUnits * pricePerUnit);
+        if (totalAmount < 1) {
+            return res.status(400).json({ success: false, message: 'Minimum Razorpay live payment amount is ₹1.00.' });
+        }
+
+        const rzpOrder = await razorpayService.createOrder({
+            userId,
+            amountInRupees: totalAmount,
+            currency: 'INR',
+            purpose: 'digital_land',
+            receiptPrefix: 'LND',
+            notes: {
+                project_id: String(project.id),
+                project_name: String(project.project_name).slice(0, 80),
+                units: String(reqUnits),
+                unit_name: String(project.unit_name)
+            },
+            metadata: {
+                projectId: project.id,
+                projectName: project.project_name,
+                location: project.location,
+                unitName: project.unit_name,
+                units: reqUnits,
+                pricePerUnit,
+                totalAmount,
+                notes
+            }
+        });
+
+        return res.status(200).json({
+            success: true,
+            message: 'Razorpay Digital Land checkout order created.',
+            data: {
+                ...rzpOrder,
+                projectId: project.id,
+                projectName: project.project_name,
+                location: project.location,
+                unitName: project.unit_name,
+                units: reqUnits,
+                pricePerUnit,
+                totalAmount,
+                formattedTotalAmount: formatCurrency(totalAmount)
+            }
+        });
+    } catch (error) {
+        console.error('Create Razorpay Digital Land Order Error:', error);
+        return res.status(error.status || 500).json({
+            success: false,
+            message: error.message || 'Unable to initiate Razorpay checkout for Digital Land.'
+        });
+    }
+};
+
+// ==========================================
+// 15. POST /api/land/razorpay/verify - Verify Signature & Allocate Land Parcel Instantly
+// ==========================================
+exports.verifyRazorpayLandOrder = async (req, res) => {
+    const conn = await db.getConnection();
+    try {
+        await ensureLandLiveSchema();
+        const userId = req.user?.userId;
+        if (!userId) {
+            return res.status(401).json({ success: false, message: 'Unauthorized access.' });
+        }
+
+        const {
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature
+        } = req.body || {};
+
+        await conn.beginTransaction();
+
+        const verification = await razorpayService.verifyAndLockOrder({
+            userId,
+            razorpay_order_id,
+            razorpay_payment_id,
+            razorpay_signature,
+            expectedPurpose: 'digital_land',
+            connection: conn
+        });
+
+        if (verification.alreadyProcessed) {
+            const [existingOrderRows] = await conn.query(
+                `SELECT o.id, o.order_reference, o.project_id, o.units, o.price_per_unit, o.total_amount,
+                        o.status, o.payment_method, o.razorpay_order_id, o.razorpay_payment_id, o.created_at,
+                        p.project_name, p.location, p.unit_name, p.available_units
+                 FROM land_orders o
+                 JOIN land_projects p ON o.project_id = p.id
+                 WHERE o.razorpay_order_id = ? AND o.user_id = ?
+                 LIMIT 1`,
+                [razorpay_order_id, userId]
+            );
+            await conn.commit();
+            if (existingOrderRows.length > 0) {
+                const ex = existingOrderRows[0];
+                return res.status(200).json({
+                    success: true,
+                    idempotent: true,
+                    message: 'Payment already verified and land parcel allocated.',
+                    data: {
+                        orderId: ex.id,
+                        orderReference: ex.order_reference,
+                        projectId: ex.project_id,
+                        projectName: ex.project_name,
+                        location: ex.location,
+                        units: toDecimal(ex.units),
+                        unitName: ex.unit_name,
+                        pricePerUnit: toDecimal(ex.price_per_unit),
+                        totalAmount: toDecimal(ex.total_amount),
+                        formattedTotalAmount: formatCurrency(ex.total_amount),
+                        status: ex.status,
+                        paymentMethod: ex.payment_method,
+                        razorpayOrderId: ex.razorpay_order_id,
+                        razorpayPaymentId: ex.razorpay_payment_id,
+                        newAvailableUnits: toDecimal(ex.available_units),
+                        createdAt: ex.created_at
+                    }
+                });
+            }
+        }
+
+        let meta = {};
+        try {
+            meta = verification.order?.metadata ? JSON.parse(verification.order.metadata) : {};
+        } catch (_) {
+            meta = {};
+        }
+
+        const projectId = Number(meta.projectId || req.body?.projectId);
+        const reqUnits = parseFloat(meta.units || req.body?.units);
+        const orderNotes = String(meta.notes || req.body?.notes || '').trim().slice(0, 255);
+
+        if (!projectId || !reqUnits || reqUnits <= 0) {
+            await conn.rollback();
+            return res.status(400).json({ success: false, message: 'Invalid Digital Land order metadata.' });
+        }
+
+        const [projRows] = await conn.query(
+            `SELECT id, project_name, location, unit_name, price_per_unit, available_units, status
+             FROM land_projects
+             WHERE id = ?
+             FOR UPDATE`,
+            [projectId]
+        );
+        if (!projRows.length) {
+            await conn.rollback();
+            return res.status(404).json({ success: false, message: 'Land project not found.' });
+        }
+
+        const project = projRows[0];
+        const availableUnits = parseFloat(project.available_units) || 0;
+        if (reqUnits > availableUnits) {
+            await conn.rollback();
+            return res.status(400).json({
+                success: false,
+                message: `Only ${availableUnits} ${project.unit_name} available in ${project.project_name}. Contact support with Payment ID ${razorpay_payment_id}.`
+            });
+        }
+
+        const paidAmount = toDecimal(verification.order.amount || (reqUnits * toDecimal(project.price_per_unit)));
+        const pricePerUnit = toDecimal(meta.pricePerUnit || project.price_per_unit);
+        const newAvailableUnits = toDecimal(Math.max(0, availableUnits - reqUnits));
+
+        // 1. Deduct live inventory immediately
+        await conn.query(
+            `UPDATE land_projects SET available_units = ?, updated_at = NOW() WHERE id = ?`,
+            [newAvailableUnits, project.id]
+        );
+
+        // 2. Insert verified approved land order
+        const dateCode = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+        const randomCode = crypto.randomBytes(3).toString('hex').toUpperCase();
+        const orderReference = `LND-RZP-${dateCode}-${randomCode}`;
+        const payMethodLabel = `Razorpay Live (${verification.order.payment_method_used || 'razorpay'})`;
+
+        const [orderResult] = await conn.query(
+            `INSERT INTO land_orders
+             (order_reference, user_id, project_id, units, price_per_unit, total_amount, status, payment_method, razorpay_order_id, razorpay_payment_id, notes, approved_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?, ?, NOW())`,
+            [
+                orderReference,
+                userId,
+                project.id,
+                reqUnits,
+                pricePerUnit,
+                paidAmount,
+                payMethodLabel,
+                razorpay_order_id,
+                razorpay_payment_id,
+                orderNotes || `Instant Razorpay Live purchase (${razorpay_payment_id})`
+            ]
+        );
+        const newOrderId = orderResult.insertId;
+
+        // 3. Immediately update or insert land_holdings
+        const [existingHoldings] = await conn.query(
+            `SELECT id, units_owned, total_invested
+             FROM land_holdings
+             WHERE user_id = ? AND project_id = ?
+             FOR UPDATE`,
+            [userId, project.id]
+        );
+
+        if (existingHoldings.length > 0) {
+            const h = existingHoldings[0];
+            const newUnitsOwned = toDecimal((parseFloat(h.units_owned) || 0) + reqUnits);
+            const newTotalInvested = toDecimal((parseFloat(h.total_invested) || 0) + paidAmount);
+            const newAvgPrice = newUnitsOwned > 0 ? toDecimal(newTotalInvested / newUnitsOwned) : pricePerUnit;
+            await conn.query(
+                `UPDATE land_holdings
+                 SET units_owned = ?, average_purchase_price = ?, total_invested = ?, status = 'active', updated_at = NOW()
+                 WHERE id = ?`,
+                [newUnitsOwned, newAvgPrice, newTotalInvested, h.id]
+            );
+        } else {
+            await conn.query(
+                `INSERT INTO land_holdings
+                 (user_id, project_id, units_owned, average_purchase_price, total_invested, status)
+                 VALUES (?, ?, ?, ?, ?, 'active')`,
+                [userId, project.id, reqUnits, pricePerUnit, paidAmount]
+            );
+        }
+
+        // 4. Record in land_transactions & global payments ledger
+        await conn.query(
+            `INSERT INTO land_transactions
+             (user_id, order_id, project_id, order_reference, transaction_type, units, amount, status, description)
+             VALUES (?, ?, ?, ?, 'razorpay_purchase', ?, ?, 'completed', ?)`,
+            [
+                userId,
+                newOrderId,
+                project.id,
+                orderReference,
+                reqUnits,
+                paidAmount,
+                `Razorpay Live Payment (${razorpay_payment_id}) for ${reqUnits} ${project.unit_name} in ${project.project_name}`
+            ]
+        );
+
+        await razorpayService.recordGatewayPayment({
+            connection: conn,
+            userId,
+            amount: paidAmount,
+            paymentMethod: 'razorpay_digital_land',
+            providerReference: razorpay_payment_id,
+            orderId: razorpay_order_id,
+            description: `Digital Land (${project.project_name} • ${reqUnits} ${project.unit_name}) [RZP: ${razorpay_payment_id}]`
+        });
+
+        await NotificationService.notify({
+            userId,
+            title: 'Digital Land Parcel Allocated (Live)',
+            message: `Razorpay payment ${razorpay_payment_id} verified! ${reqUnits} ${project.unit_name} of ${project.project_name} (${formatCurrency(paidAmount)}) has been added to your holdings.`,
+            category: 'digital_land',
+            type: 'success',
+            referenceId: newOrderId,
+            referenceType: 'LAND_ORDER_APPROVED',
+            notificationType: 'LAND_ORDER_APPROVED',
+            conn
+        });
+
+        await conn.commit();
+
+        return res.status(201).json({
+            success: true,
+            message: `Payment verified via Razorpay Live! ${reqUnits} ${project.unit_name} allocated to your Digital Land portfolio.`,
+            data: {
+                orderId: newOrderId,
+                orderReference,
+                projectId: project.id,
+                projectName: project.project_name,
+                location: project.location,
+                units: reqUnits,
+                unitName: project.unit_name,
+                pricePerUnit,
+                formattedPricePerUnit: `${formatCurrency(pricePerUnit)} / ${project.unit_name}`,
+                totalAmount: paidAmount,
+                formattedTotalAmount: formatCurrency(paidAmount),
+                status: 'approved',
+                paymentMethod: payMethodLabel,
+                razorpayOrderId: razorpay_order_id,
+                razorpayPaymentId: razorpay_payment_id,
+                mode: razorpayService.getMode(),
+                newAvailableUnits,
+                createdAt: new Date()
+            }
+        });
+    } catch (error) {
+        await conn.rollback();
+        console.error('Verify Razorpay Digital Land Error:', error);
+        return res.status(error.status || 500).json({
+            success: false,
+            code: error.code || 'LAND_RAZORPAY_VERIFY_FAILED',
+            message: error.message || 'Unable to verify Razorpay payment for Digital Land.'
+        });
+    } finally {
+        conn.release();
+    }
+};
+
+// ==========================================
+// 16. GET /api/land/live-feed - Real-Time Digital Land Telemetry & Gateway Status
+// ==========================================
+exports.getLiveLandFeed = async (req, res) => {
+    try {
+        const [projects] = await db.execute(
+            `SELECT p.id, p.project_name, p.location, p.total_units, p.available_units, p.unit_name, p.price_per_unit, p.status, p.updated_at,
+                    (SELECT v.previous_valuation FROM land_valuations v WHERE v.project_id = p.id ORDER BY v.valued_at DESC, v.id DESC LIMIT 1) AS prev_val,
+                    (SELECT v.current_valuation FROM land_valuations v WHERE v.project_id = p.id ORDER BY v.valued_at DESC, v.id DESC LIMIT 1) AS curr_val
+             FROM land_projects p
+             WHERE p.status = 'active'
+             ORDER BY p.id ASC`
+        );
+
+        const feedProjects = projects.map((p) => {
+            const prevVal = toDecimal(p.prev_val);
+            const currVal = toDecimal(p.curr_val);
+            const growthPct = prevVal > 0 ? toDecimal(((currVal - prevVal) / prevVal) * 100) : 0;
+            return {
+                id: p.id,
+                projectName: p.project_name,
+                location: p.location,
+                totalUnits: toDecimal(p.total_units),
+                availableUnits: toDecimal(p.available_units),
+                unitName: p.unit_name,
+                pricePerUnit: toDecimal(p.price_per_unit),
+                growthPercentage: growthPct,
+                updatedAt: p.updated_at
+            };
+        });
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                razorpayConnected: razorpayService.isConfigured(),
+                razorpayMode: razorpayService.getMode(),
+                razorpayKeyId: razorpayService.getKeyId(),
+                syncedAt: new Date().toISOString(),
+                projects: feedProjects
+            }
+        });
+    } catch (error) {
+        console.error('Get Live Land Feed Error:', error);
+        return res.status(500).json({ success: false, message: 'Failed to retrieve live Digital Land feed.' });
     }
 };
 

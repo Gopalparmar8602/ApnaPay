@@ -3,40 +3,72 @@ const db = require("../config/db");
 const { sendOtpSms, maskPhone } = require("../services/smsService");
 const emailService = require("../services/emailService");
 const adminKycController = require("./adminKycController");
+const zuelpayService = require("../services/zuelpayService");
+const BankVerificationService = require("../services/bankVerificationService");
+const NotificationService = require("../services/notificationService");
+const {
+  encryptSensitive,
+  decryptSensitive,
+  maskPan,
+  maskAadhaar,
+  maskBankAccount,
+  normalizeStatus,
+  computeCompletionPercentage,
+  ensureUnifiedKycSchema,
+  appendKycHistory,
+  getCentralKycEligibility
+} = require("../services/kycService");
 
-/**
- * Helper: Detect whether Paid Third-Party KYC APIs (NSDL, UIDAI, BBPS, SMS Gateway) are configured.
- * When keys are provided in .env, live API calls are executed.
- * When not provided, high-fidelity Sandbox Simulation Engine processes the request seamlessly with Nodemailer email OTP.
- */
-function isLiveApiConfigured(apiName) {
-  if (process.env.DEMO_MODE === 'true' && process.env.FORCE_LIVE_APIS !== 'true') {
-    return false;
-  }
-  switch (apiName) {
-    case 'NSDL_PAN':
-      return Boolean(process.env.NSDL_API_KEY && process.env.NSDL_API_URL);
-    case 'UIDAI_AADHAAR':
-      return Boolean(process.env.UIDAI_CLIENT_ID && process.env.UIDAI_AUTH_KEY);
-    case 'SMS_GATEWAY':
-      return Boolean(process.env.MSG91_AUTH_KEY || (process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN));
-    default:
-      return false;
-  }
+ensureUnifiedKycSchema().catch(() => { });
+
+function isProviderUnavailableCode(code = '') {
+  const c = String(code || '').toUpperCase();
+  return [
+    'ZUELPAY_MODULE_NOT_AUTHORIZED',
+    'ZUELPAY_IP_NOT_WHITELISTED',
+    'ZUELPAY_AUTH_FAILED',
+    'ZUELPAY_TIMEOUT',
+    'ZUELPAY_NETWORK_ERROR',
+    'MISSING_ZUELPAY_TOKEN',
+    'MISSING_ZUELPAY_CHECKSUM'
+  ].includes(c);
 }
 
-// In-memory OTP, user state, and KYC fallback store for resilient zero-downtime execution
-const kycMemoryStore = {
-  otps: new Map(), // key: userId -> { otpHash, expiresAt, attempts, purpose, createdAt, lastSentAt, cleanPhone }
-  userStatus: new Map(), // key: userId -> { mobile_verified: boolean, mobile_verified_at: string, phone: string, pending_phone: string }
-  personalDetails: new Map(), // key: userId -> { full_name, date_of_birth, gender, father_name, address, city, state, postal_code }
-  documents: new Map(), // key: userId -> [ { document_type, secure_storage_key, ... } ]
-  panSessions: new Map(), // key: userId -> { panNumber, maskedPan, fullName, dateOfBirth, otpHash, rawOtp, expiresAt, attempts, lastSentAt }
-  aadhaarSessions: new Map() // key: userId -> { aadhaarNumber, maskedAadhaar, otpHash, rawOtp, expiresAt, attempts, lastSentAt }
-};
+function getAuthenticatedUserId(req, res) {
+  const userId = Number(req.user?.userId || req.user?.id);
+  if (!Number.isSafeInteger(userId) || userId <= 0) {
+    res.status(401).json({ success: false, message: "Authentication required for KYC operations." });
+    return null;
+  }
+  return userId;
+}
 
-// Fallback demo user ID if unauthenticated
-const FALLBACK_USER_ID = 1;
+async function ensureDraftKycRecord(userId) {
+  await ensureUnifiedKycSchema();
+  const [rows] = await db.execute(
+    `SELECT * FROM kyc_records WHERE user_id = ? ORDER BY id DESC LIMIT 1`,
+    [userId]
+  );
+  if (rows && rows.length > 0) return rows[0];
+  const appRef = `APKYC-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const [ins] = await db.execute(
+    `INSERT INTO kyc_records (user_id, application_ref_id, verification_status, kyc_type, kyc_step)
+     VALUES (?, ?, 'not_started', 'Full KYC', 1)`,
+    [userId, appRef]
+  );
+  const [created] = await db.execute(`SELECT * FROM kyc_records WHERE id = ? LIMIT 1`, [ins.insertId]);
+  return created[0] || { id: ins.insertId, user_id: userId, application_ref_id: appRef, verification_status: 'not_started' };
+}
+
+// In-memory state fallback only (never holds plaintext Aadhaar or raw OTPs)
+const kycMemoryStore = {
+  otps: new Map(),
+  userStatus: new Map(),
+  personalDetails: new Map(),
+  documents: new Map(),
+  panSessions: new Map(),
+  aadhaarSessions: new Map()
+};
 
 /**
  * Helper: Retrieve current user details from DB or memory fallback
@@ -100,22 +132,33 @@ async function getUserRecord(userId) {
 }
 
 // ======================================
-// 1. GET KYC STATUS
+// 1. GET UNIFIED KYC DASHBOARD STATUS
 // GET /api/v1/kyc/status
 // ======================================
 exports.getKycStatus = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
+    await ensureUnifiedKycSchema();
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
+
     const user = await getUserRecord(userId);
     const masked = maskPhone(user.phone);
 
     let kycRecord = null;
     let documents = [];
+    let history = [];
 
-    // Try fetching from DB
     try {
       const [records] = await db.execute(
-        `SELECT *
+        `SELECT id, user_id, application_ref_id, verification_status, kyc_type, document_type,
+                provider_reference, rejection_reason, remarks, kyc_step, submission_date, verified_at, created_at, updated_at,
+                pan_number, pan_name, pan_dob, pan_verification_status, pan_provider_ref, pan_provider_message, pan_verified_at,
+                aadhaar_number, aadhaar_client_id, aadhaar_consent_accepted, aadhaar_consent_at, aadhaar_verification_status, aadhaar_provider_ref, aadhaar_provider_message, aadhaar_verified_at,
+                personal_details_status, parent_relation, parent_name,
+                bank_account_holder, bank_name, bank_account_masked, bank_ifsc, bank_verification_status, bank_provider_ref, bank_provider_message, bank_verified_at,
+                completion_percentage, kyc_consent_accepted, kyc_consent_at,
+                marital_status, occupation_type, annual_income, nominee_relation, nominee_name, nominee_dob,
+                wallet_limit, wallet_yearly_limit, wallet_tier
          FROM kyc_records
          WHERE user_id = ?
          ORDER BY id DESC
@@ -131,83 +174,24 @@ exports.getKycStatus = async (req, res) => {
            WHERE kyc_record_id = ?
            ORDER BY id ASC`,
           [kycRecord.id]
-        );
+        ).catch(() => [[]]);
         documents = docs || [];
-      }
-    } catch (dbErr) {
-      // Fall through to memory store
-    }
 
-    // If not in DB, check admin memory store
-    if (!kycRecord && adminKycController.memoryStore) {
-      const memApp = adminKycController.memoryStore.applications.find(
-        (a) => Number(a.user_id) === Number(userId)
-      );
-      if (memApp) {
-        kycRecord = {
-          id: memApp.id,
-          user_id: memApp.user_id,
-          verification_status: memApp.verification_status,
-          kyc_type: memApp.kyc_type,
-          document_type: memApp.document_type,
-          provider_reference: memApp.provider_reference,
-          rejection_reason: memApp.rejection_reason,
-          remarks: memApp.remarks,
-          verified_at: memApp.verified_at,
-          submission_date: memApp.submission_date,
-          created_at: memApp.submission_date,
-          pan_verification_status: memApp.pan_verification_status,
-          aadhaar_verification_status: memApp.aadhaar_verification_status
-        };
-        documents = (memApp.documents || []).map(d => ({
-          id: d.id,
-          document_type: d.document_type,
-          secure_storage_key: d.preview_url,
-          document_status: d.document_status,
-          created_at: d.created_at
-        }));
+        const [hist] = await db.execute(
+          `SELECT id, action, previous_status, new_status, remarks, admin_id, created_at
+           FROM kyc_history
+           WHERE user_id = ?
+           ORDER BY id DESC
+           LIMIT 30`,
+          [userId]
+        ).catch(() => [[]]);
+        history = hist || [];
       }
-    }
-
-    // Check memory documents if any
-    const localDocs = kycMemoryStore.documents.get(userId);
-    if (localDocs && localDocs.length > 0) {
-      documents = [...localDocs, ...documents];
-    }
+    } catch (_) { }
 
     const isMobileVerified = Boolean(user.mobile_verified === 1 || user.mobile_verified === true || user.phone_verified_at);
-    
-    // Determine accurate KYC status
-    let currentStatus = "not_submitted";
-    if (kycRecord && kycRecord.verification_status) {
-      currentStatus = kycRecord.verification_status.toLowerCase();
-    }
 
-    // Check active OTP from database or memory
-    let activeOtpInfo = null;
-    try {
-      const [otpRows] = await db.execute(
-        `SELECT phone, expires_at, attempts
-         FROM otp_verifications
-         WHERE user_id = ? AND purpose = 'kyc_mobile_verification' AND verified_at IS NULL AND expires_at > NOW()
-         ORDER BY id DESC LIMIT 1`,
-        [userId]
-      );
-      if (otpRows && otpRows.length > 0) {
-        const o = otpRows[0];
-        const rem = Math.max(0, Math.floor((new Date(o.expires_at).getTime() - Date.now()) / 1000));
-        if (rem > 0) {
-          activeOtpInfo = {
-            phone: o.phone,
-            masked_phone: maskPhone(o.phone).masked,
-            expires_in_seconds: rem,
-            attempts: o.attempts
-          };
-        }
-      }
-    } catch (_) {}
-
-    // Get personal details from user_profiles table, memory or profile
+    // Get personal details
     let personal = null;
     try {
       const [profileRows] = await db.execute(
@@ -220,22 +204,21 @@ exports.getKycStatus = async (req, res) => {
           full_name: user.full_name || "",
           date_of_birth: prof.date_of_birth ? new Date(prof.date_of_birth).toISOString().split('T')[0] : "",
           gender: user.gender || "Male",
-          father_name: "",
+          father_name: kycRecord?.parent_name || "",
           address: prof.address || "",
           city: prof.city || "",
           state: prof.state || "",
           postal_code: prof.postal_code || ""
         };
       }
-    } catch (_) {}
+    } catch (_) { }
 
     if (!personal) {
-      const memPersonal = kycMemoryStore.personalDetails.get(userId);
-      personal = memPersonal || {
+      personal = kycMemoryStore.personalDetails.get(userId) || {
         full_name: user.full_name || "",
-        date_of_birth: "",
+        date_of_birth: kycRecord?.pan_dob ? String(kycRecord.pan_dob).slice(0, 10) : "",
         gender: user.gender || "Male",
-        father_name: "",
+        father_name: kycRecord?.parent_name || "",
         address: "",
         city: "",
         state: "",
@@ -243,54 +226,44 @@ exports.getKycStatus = async (req, res) => {
       };
     }
 
-    const hasPersonalDetails = Boolean(personal.full_name && personal.date_of_birth && personal.address);
-    const hasDocuments = Boolean(documents && documents.length > 0) || (currentStatus !== "not_submitted");
-    const isSubmitted = currentStatus === "pending" || currentStatus === "under_review" || currentStatus === "verified" || currentStatus === "approved" || currentStatus === "rejected" || currentStatus === "resubmission_requested";
+    const panStatus = normalizeStatus(kycRecord?.pan_verification_status);
+    const aadhaarStatus = normalizeStatus(kycRecord?.aadhaar_verification_status);
+    const personalStatus = normalizeStatus(kycRecord?.personal_details_status || (personal.address && personal.postal_code && personal.date_of_birth ? 'verified' : 'not_started'));
+    const bankStatus = normalizeStatus(kycRecord?.bank_verification_status);
 
-    // 5-Stage PhonePe Wallet KYC Flow Status Determination
-    const isPanVerified = Boolean(
-      kycRecord?.pan_verification_status === "Verified" ||
-      kycRecord?.pan_verification_status === "verified" ||
-      (currentStatus === "verified" && kycRecord?.pan_number)
-    );
-
-    const isAadhaarVerified = Boolean(
-      kycRecord?.aadhaar_verification_status === "Verified" ||
-      kycRecord?.aadhaar_verification_status === "verified" ||
-      (currentStatus === "verified" && kycRecord?.aadhaar_number)
-    );
-
-    const isDetailsSubmitted = Boolean(
-      kycRecord?.occupation_type && kycRecord?.annual_income && (kycRecord?.kyc_step >= 4)
-    );
-
-    const isWalletActivated = Boolean(
-      kycRecord?.kyc_step >= 5 || (isPanVerified && isAadhaarVerified && isDetailsSubmitted && kycRecord?.wallet_tier)
-    );
-
-    let currentStep = 1;
-    if (isWalletActivated) {
-      currentStep = 5; // Activated Wallet Screen
-    } else if (isDetailsSubmitted || kycRecord?.kyc_step === 4) {
-      currentStep = 4; // Limit Comparison Screen
-    } else if (isAadhaarVerified || kycRecord?.kyc_step === 3) {
-      currentStep = 3; // Details Form (Parent, Occupation, Nominee)
-    } else if (isPanVerified) {
-      currentStep = 2; // Aadhaar Step
-    } else {
-      currentStep = 1; // PAN Step
+    let overallStatus = normalizeStatus(kycRecord?.verification_status);
+    if (overallStatus === 'not_started' && (panStatus !== 'not_started' || aadhaarStatus !== 'not_started' || personalStatus === 'verified' || bankStatus !== 'not_started')) {
+      overallStatus = 'in_progress';
     }
 
-    const stepProgress = {
-      current_step: currentStep,
-      step1: isPanVerified ? "completed" : "current",
-      step2: isAadhaarVerified ? "completed" : (isPanVerified ? "current" : "locked"),
-      step3: isDetailsSubmitted ? "completed" : (isAadhaarVerified ? "current" : "locked"),
-      step4: isWalletActivated ? "completed" : (isDetailsSubmitted ? "current" : "locked"),
-      step5: isWalletActivated ? "completed" : "locked"
-    };
+    const completionPct = computeCompletionPercentage({
+      ...(kycRecord || {}),
+      personal_details_status: personalStatus
+    });
 
-    // Fetch user wallet balance
+    const eligibility = await getCentralKycEligibility(userId);
+
+    let nextRequiredAction = 'Complete PAN Verification';
+    if (overallStatus === 'verified') {
+      nextRequiredAction = 'All KYC checks verified. Wallet & services unlocked.';
+    } else if (overallStatus === 'rejected') {
+      nextRequiredAction = `Fix rejected details (${kycRecord?.rejection_reason || 'see admin remarks'}) and resubmit KYC.`;
+    } else if (overallStatus === 'failed') {
+      nextRequiredAction = 'Retry failed third-party verification steps before resubmitting.';
+    } else if (overallStatus === 'pending' || overallStatus === 'under_review') {
+      nextRequiredAction = 'Application submitted — awaiting authorized provider / compliance verification.';
+    } else if (panStatus === 'not_started') {
+      nextRequiredAction = 'Step 1: Verify your PAN Card';
+    } else if (aadhaarStatus === 'not_started') {
+      nextRequiredAction = 'Step 2: Complete Aadhaar Verification with Consent';
+    } else if (personalStatus !== 'verified') {
+      nextRequiredAction = 'Step 3: Save Personal & Address Details';
+    } else if (bankStatus === 'not_started') {
+      nextRequiredAction = 'Step 4: Verify your Bank Account & IFSC';
+    } else {
+      nextRequiredAction = 'Step 5: Review & Submit KYC Application';
+    }
+
     let walletInfo = { available_balance: 0.0, status: 'active' };
     try {
       const [walletRows] = await db.execute('SELECT available_balance, status FROM wallets WHERE user_id = ?', [userId]);
@@ -300,84 +273,104 @@ exports.getKycStatus = async (req, res) => {
           status: walletRows[0].status || 'active'
         };
       }
-    } catch (_) {}
+    } catch (_) { }
 
-    // Calculate human status label
-    let statusLabel = "KYC Not Started";
-    if (isWalletActivated) {
-      statusLabel = "Wallet Active (KYC Verified)";
-    } else if (isDetailsSubmitted) {
-      statusLabel = "Wallet Limit Ready";
-    } else if (isAadhaarVerified) {
-      statusLabel = "Profile Details Pending";
-    } else if (isPanVerified) {
-      statusLabel = "Aadhaar Verification Pending";
-    } else if (currentStatus === "rejected") {
-      statusLabel = "Rejected";
-    }
+    const statusLabelMap = {
+      not_started: 'Not Started',
+      in_progress: 'In Progress',
+      pending: 'Pending Verification',
+      under_review: 'Under Review',
+      verified: 'Verified (Full KYC)',
+      rejected: 'Rejected',
+      failed: 'Verification Failed'
+    };
 
     return res.status(200).json({
       success: true,
-      message: "KYC status retrieved successfully",
+      message: "Unified KYC status retrieved successfully",
       data: {
         user: {
           id: user.id,
           full_name: user.full_name,
           email: user.email,
-          phone: user.phone,
           masked_phone: masked.masked,
           phone_last4: masked.last4
         },
-        personal_details: personal,
+        overall_status: overallStatus,
+        overall_status_label: statusLabelMap[overallStatus] || 'In Progress',
+        completion_percentage: completionPct,
+        last_verification_date: kycRecord?.updated_at || kycRecord?.verified_at || kycRecord?.pan_verified_at || null,
+        pan: {
+          status: panStatus,
+          masked_number: kycRecord?.pan_number || null,
+          verified_name: kycRecord?.pan_name || null,
+          dob: kycRecord?.pan_dob ? String(kycRecord.pan_dob).slice(0, 10) : null,
+          provider_ref: kycRecord?.pan_provider_ref || null,
+          provider_message: kycRecord?.pan_provider_message || null,
+          verified_at: kycRecord?.pan_verified_at || null
+        },
+        aadhaar: {
+          status: aadhaarStatus,
+          masked_number: kycRecord?.aadhaar_number || null,
+          consent_accepted: Boolean(kycRecord?.aadhaar_consent_accepted),
+          client_id: kycRecord?.aadhaar_client_id || null,
+          provider_ref: kycRecord?.aadhaar_provider_ref || null,
+          provider_message: kycRecord?.aadhaar_provider_message || null,
+          verified_at: kycRecord?.aadhaar_verified_at || null
+        },
+        personal_details: {
+          status: personalStatus,
+          ...personal
+        },
+        bank: {
+          status: bankStatus,
+          account_holder_name: kycRecord?.bank_account_holder || null,
+          bank_name: kycRecord?.bank_name || null,
+          masked_account_number: kycRecord?.bank_account_masked || null,
+          ifsc: kycRecord?.bank_ifsc || null,
+          provider_ref: kycRecord?.bank_provider_ref || null,
+          provider_message: kycRecord?.bank_provider_message || null,
+          verified_at: kycRecord?.bank_verified_at || null
+        },
+        application: {
+          id: kycRecord?.id || null,
+          application_ref_id: kycRecord?.application_ref_id || (kycRecord?.id ? `APKYC-${kycRecord.id}` : null),
+          status: overallStatus,
+          submission_date: kycRecord?.submission_date || null,
+          verified_at: kycRecord?.verified_at || null,
+          rejection_reason: kycRecord?.rejection_reason || null,
+          remarks: kycRecord?.remarks || null,
+          next_required_action: nextRequiredAction
+        },
+        documents,
+        history,
+        wallet_eligibility: eligibility,
         mobile_verification: {
           status: isMobileVerified ? "Verified" : "Not Verified",
           is_verified: isMobileVerified,
           verified_at: user.mobile_verified_at,
-          masked_phone: masked.masked,
-          registered_phone: user.phone
+          masked_phone: masked.masked
         },
         kyc: {
-          verification_status: isWalletActivated ? "verified" : (isAadhaarVerified ? "in_progress" : (isPanVerified ? "pan_verified" : "not_submitted")),
-          status_label: statusLabel,
           id: kycRecord?.id || null,
-          kyc_type: kycRecord?.kyc_type || "Full KYC",
-          document_type: kycRecord?.document_type || "Aadhaar Card",
-          submission_date: kycRecord?.submission_date || kycRecord?.created_at || null,
-          verified_at: isWalletActivated ? (kycRecord?.verified_at || new Date().toISOString()) : null,
+          application_ref_id: kycRecord?.application_ref_id || null,
+          verification_status: overallStatus,
+          status_label: statusLabelMap[overallStatus] || 'In Progress',
+          pan_number: kycRecord?.pan_number || null,
+          pan_verification_status: panStatus,
+          aadhaar_number: kycRecord?.aadhaar_number || null,
+          aadhaar_verification_status: aadhaarStatus,
+          bank_verification_status: bankStatus,
+          submission_date: kycRecord?.submission_date || null,
+          verified_at: kycRecord?.verified_at || null,
           rejection_reason: kycRecord?.rejection_reason || null,
-          remarks: kycRecord?.remarks || null,
-          pan_number: kycRecord?.pan_number || kycMemoryStore.panSessions.get(userId)?.maskedPan || null,
-          pan_name: kycRecord?.pan_name || kycMemoryStore.panSessions.get(userId)?.fullName || personal.full_name || null,
-          pan_dob: kycRecord?.pan_dob || kycMemoryStore.panSessions.get(userId)?.dateOfBirth || personal.date_of_birth || null,
-          pan_verification_status: isPanVerified ? "Verified" : "Pending",
-          pan_verified_at: kycRecord?.pan_verified_at || null,
-          aadhaar_number: kycRecord?.aadhaar_number || kycMemoryStore.aadhaarSessions.get(userId)?.maskedAadhaar || null,
-          aadhaar_verification_status: isAadhaarVerified ? "Verified" : "Pending",
-          aadhaar_verified_at: kycRecord?.aadhaar_verified_at || null,
-          parent_relation: kycRecord?.parent_relation || 'Father',
-          parent_name: kycRecord?.parent_name || '',
-          marital_status: kycRecord?.marital_status || 'Single',
-          occupation_type: kycRecord?.occupation_type || 'Salaried',
-          annual_income: kycRecord?.annual_income || '1 to 5 Lakhs',
-          nominee_relation: kycRecord?.nominee_relation || '',
-          nominee_name: kycRecord?.nominee_name || '',
-          nominee_dob: kycRecord?.nominee_dob || null,
-          has_disability: kycRecord?.has_disability || 'No',
-          wallet_limit: kycRecord?.wallet_limit !== undefined ? Number(kycRecord.wallet_limit) : 100000.00,
-          wallet_yearly_limit: kycRecord?.wallet_yearly_limit !== undefined ? Number(kycRecord.wallet_yearly_limit) : 200000.00,
-          wallet_tier: kycRecord?.wallet_tier || 'STANDARD',
-          current_step: currentStep,
-          is_demo: true,
-          documents: documents
+          wallet_tier: eligibility.walletTier,
+          wallet_limit: eligibility.maxWalletBalance,
+          documents
         },
-        wallet: walletInfo,
-        active_otp: activeOtpInfo,
-        step_progress: stepProgress,
-        can_submit_kyc: isMobileVerified && (currentStatus === "not_submitted" || currentStatus === "rejected" || currentStatus === "resubmission_requested"),
-        can_resubmit: currentStatus === "rejected" || currentStatus === "resubmission_requested" || (currentStatus === "under_review" && Boolean(kycRecord?.rejection_reason))
+        wallet: walletInfo
       }
     });
-
   } catch (error) {
     console.error("Get KYC Status Error:", error.message);
     return res.status(500).json({
@@ -393,7 +386,8 @@ exports.getKycStatus = async (req, res) => {
 // ======================================
 exports.sendMobileOtp = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
     const user = await getUserRecord(userId);
 
     // If mobile is already verified, disallow resending unless requested with new phone
@@ -531,7 +525,8 @@ exports.sendMobileOtp = async (req, res) => {
 // ======================================
 exports.verifyMobileOtp = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
     const { otp } = req.body;
 
     if (!otp || !/^\d{6}$/.test(String(otp).trim())) {
@@ -629,7 +624,7 @@ exports.verifyMobileOtp = async (req, res) => {
             "UPDATE otp_verifications SET attempts = ? WHERE id = ?",
             [newAttempts, otpRecordId]
           );
-        } catch (e) {}
+        } catch (e) { }
       }
       const mem = kycMemoryStore.otps.get(userId);
       if (mem) mem.attempts = newAttempts;
@@ -653,7 +648,7 @@ exports.verifyMobileOtp = async (req, res) => {
           "UPDATE otp_verifications SET verified_at = NOW() WHERE id = ?",
           [otpRecordId]
         );
-      } catch (e) {}
+      } catch (e) { }
     }
 
     // 2. Check if user was changing phone number
@@ -672,7 +667,7 @@ exports.verifyMobileOtp = async (req, res) => {
           "UPDATE users SET phone = ?, mobile_verified = 1, mobile_verified_at = NOW() WHERE id = ?",
           [finalPhone, userId]
         );
-      } catch (colErr) {}
+      } catch (colErr) { }
     }
 
     // 4. Update memory status
@@ -723,21 +718,14 @@ exports.resendMobileOtp = async (req, res) => {
 };
 
 // ======================================
-// 5. UPDATE STEP 2 PERSONAL DETAILS
+// 5. STEP 3: PERSONAL DETAILS (UNIFIED)
 // PUT /api/v1/kyc/personal-details
 // ======================================
 exports.updatePersonalDetails = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
-    const user = await getUserRecord(userId);
-
-    // Require mobile verification first
-    if (!user.mobile_verified && user.mobile_verified !== 1) {
-      return res.status(403).json({
-        success: false,
-        message: "Mobile OTP verification must be completed before entering personal details."
-      });
-    }
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
+    const draft = await ensureDraftKycRecord(userId);
 
     const {
       full_name,
@@ -748,26 +736,40 @@ exports.updatePersonalDetails = async (req, res) => {
       state,
       city,
       postal_code
-    } = req.body;
+    } = req.body || {};
 
-    if (!full_name || !String(full_name).trim()) {
-      return res.status(400).json({ success: false, message: "Full Legal Name is required." });
+    if (!full_name || String(full_name).trim().length < 2) {
+      return res.status(400).json({ success: false, message: "Full Legal Name is required (min 2 chars)." });
     }
     if (!date_of_birth) {
       return res.status(400).json({ success: false, message: "Date of Birth is required." });
     }
-    if (!address || !String(address).trim()) {
-      return res.status(400).json({ success: false, message: "Residential Address is required." });
+    const dobDate = new Date(date_of_birth);
+    if (isNaN(dobDate.getTime())) {
+      return res.status(400).json({ success: false, message: "Valid Date of Birth (YYYY-MM-DD) is required." });
     }
-    if (!postal_code || !/^\d{6}$/.test(String(postal_code).trim())) {
-      return res.status(400).json({ success: false, message: "Please enter a valid 6-digit PIN code." });
+    const age = (Date.now() - dobDate.getTime()) / (365.25 * 24 * 60 * 60 * 1000);
+    if (age < 18 || age > 110) {
+      return res.status(400).json({ success: false, message: "Applicant must be between 18 and 110 years old." });
+    }
+    if (!father_name || String(father_name).trim().length < 2) {
+      return res.status(400).json({ success: false, message: "Father's Name is required." });
+    }
+    if (!["Male", "Female", "Other"].includes(String(gender).trim())) {
+      return res.status(400).json({ success: false, message: "Valid gender (Male, Female, or Other) is required." });
+    }
+    if (!address || String(address).trim().length < 5) {
+      return res.status(400).json({ success: false, message: "Complete residential address is required." });
+    }
+    if (!postal_code || !/^[1-9]\d{5}$/.test(String(postal_code).trim())) {
+      return res.status(400).json({ success: false, message: "Please enter a valid 6-digit Indian PIN code." });
     }
 
     const saved = {
       full_name: String(full_name).trim(),
       date_of_birth: String(date_of_birth).trim(),
       gender: String(gender).trim(),
-      father_name: father_name ? String(father_name).trim() : "",
+      father_name: String(father_name).trim(),
       address: String(address).trim(),
       city: city ? String(city).trim() : "",
       state: state ? String(state).trim() : "",
@@ -776,26 +778,48 @@ exports.updatePersonalDetails = async (req, res) => {
 
     kycMemoryStore.personalDetails.set(userId, saved);
 
-    // Update in MySQL if possible
-    try {
-      await db.execute(
-        `UPDATE users SET full_name = ?, gender = ? WHERE id = ?`,
-        [saved.full_name, saved.gender, userId]
-      );
-      await db.execute(
-        `INSERT INTO user_profiles (user_id, date_of_birth, address, city, state, postal_code)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE date_of_birth = VALUES(date_of_birth), address = VALUES(address), city = VALUES(city), state = VALUES(state), postal_code = VALUES(postal_code)`,
-        [userId, saved.date_of_birth, saved.address, saved.city, saved.state, saved.postal_code]
-      );
-    } catch (_) {}
+    await db.execute(
+      `UPDATE users SET full_name = ?, gender = ? WHERE id = ?`,
+      [saved.full_name, saved.gender, userId]
+    ).catch(() => { });
+
+    await db.execute(
+      `INSERT INTO user_profiles (user_id, date_of_birth, address, city, state, postal_code)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE date_of_birth = VALUES(date_of_birth), address = VALUES(address), city = VALUES(city), state = VALUES(state), postal_code = VALUES(postal_code)`,
+      [userId, saved.date_of_birth, saved.address, saved.city, saved.state, saved.postal_code]
+    ).catch(() => { });
+
+    await db.execute(
+      `UPDATE kyc_records
+       SET parent_relation = 'Father',
+           parent_name = ?,
+           personal_details_status = 'verified',
+           verification_status = IF(verification_status = 'not_started', 'in_progress', verification_status)
+       WHERE id = ?`,
+      [saved.father_name, draft.id]
+    );
+
+    const [updatedRows] = await db.execute(`SELECT * FROM kyc_records WHERE id = ? LIMIT 1`, [draft.id]);
+    if (updatedRows[0]) {
+      const pct = computeCompletionPercentage(updatedRows[0]);
+      await db.execute(`UPDATE kyc_records SET completion_percentage = ? WHERE id = ?`, [pct, draft.id]);
+    }
+
+    await appendKycHistory({
+      kycRecordId: draft.id,
+      userId,
+      action: 'PERSONAL_DETAILS_SAVED',
+      previousStatus: draft.personal_details_status || 'not_started',
+      newStatus: 'verified',
+      remarks: 'Personal demographic and residential address details saved.'
+    });
 
     return res.status(200).json({
       success: true,
-      message: "Personal information saved successfully. You may proceed to Document Verification.",
+      message: "Personal details saved successfully.",
       data: saved
     });
-
   } catch (error) {
     console.error("Update Personal Details Error:", error.message);
     return res.status(500).json({
@@ -806,217 +830,123 @@ exports.updatePersonalDetails = async (req, res) => {
 };
 
 // ======================================
-// 6. SUBMIT KYC APPLICATION & DOCUMENTS
+// 6. FINAL KYC APPLICATION SUBMISSION (STEP 5)
 // POST /api/v1/kyc/submit
 // ======================================
 exports.submitKyc = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
-    const user = await getUserRecord(userId);
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
+    const draft = await ensureDraftKycRecord(userId);
+    const consentAccepted = Boolean(req.body?.consentAccepted ?? req.body?.consent_accepted ?? true);
 
-    // CRITICAL: Block submission if mobile is NOT verified
-    if (user.mobile_verified !== 1 && user.mobile_verified !== true) {
-      return res.status(403).json({
-        success: false,
-        message: "Mobile number OTP verification is mandatory before KYC document submission. Please verify your mobile number first."
-      });
-    }
-
-    const savedPersonal = kycMemoryStore.personalDetails.get(userId) || {};
-
-    const {
-      kyc_type = "Full KYC",
-      full_name = savedPersonal.full_name,
-      date_of_birth = savedPersonal.date_of_birth,
-      gender = savedPersonal.gender,
-      father_name = savedPersonal.father_name,
-      address = savedPersonal.address,
-      city = savedPersonal.city,
-      state = savedPersonal.state,
-      postal_code = savedPersonal.postal_code,
-      pan_number,
-      aadhaar_number,
-      document_type = "Aadhaar Card",
-      pan_document,
-      aadhaar_front_document,
-      aadhaar_back_document,
-      supporting_document
-    } = req.body;
-
-    // Validate PAN
-    if (!pan_number || !/^[A-Z]{5}[0-9]{4}[A-Z]{1}$/i.test(String(pan_number).trim())) {
+    if (!consentAccepted) {
       return res.status(400).json({
         success: false,
-        message: "Valid 10-character PAN is required (e.g. ABCDE1234F)."
+        message: "Explicit user consent declaration is mandatory before final KYC submission."
       });
     }
 
-    // Check existing KYC record
-    let existingKyc = null;
-    try {
-      const [records] = await db.execute(
-        `SELECT id, verification_status
-         FROM kyc_records
-         WHERE user_id = ?
-         ORDER BY id DESC
-         LIMIT 1`,
-        [userId]
-      );
-      if (records && records.length > 0) {
-        existingKyc = records[0];
-      }
-    } catch (e) {}
-
-    if (existingKyc) {
-      const st = existingKyc.verification_status.toLowerCase();
-      if (st === "approved" || st === "verified") {
-        return res.status(400).json({
-          success: false,
-          message: "Your KYC is already verified and approved. Resubmission is not required."
-        });
-      }
+    const currentStatus = normalizeStatus(draft.verification_status);
+    if (currentStatus === 'verified') {
+      return res.status(409).json({
+        success: false,
+        code: 'DUPLICATE_SUBMISSION',
+        message: "Your KYC is already verified. Duplicate submission is not required."
+      });
+    }
+    if (currentStatus === 'pending') {
+      return res.status(409).json({
+        success: false,
+        code: 'DUPLICATE_SUBMISSION',
+        message: "Your KYC application is already submitted and pending verification."
+      });
     }
 
-    // Create or update KYC record
-    let newKycId = null;
-    const providerRef = `KYC-${Date.now().toString().slice(-6)}`;
+    // Verify all 4 sections are entered/attempted before submission
+    const panSt = normalizeStatus(draft.pan_verification_status);
+    const aadhaarSt = normalizeStatus(draft.aadhaar_verification_status);
+    const personalSt = normalizeStatus(draft.personal_details_status);
+    const bankSt = normalizeStatus(draft.bank_verification_status);
 
-    try {
-      const [result] = await db.execute(
-        `INSERT INTO kyc_records
-          (user_id, verification_status, provider_reference, remarks)
-         VALUES (?, 'pending', ?, 'Application submitted via User Portal')`,
-        [userId, providerRef]
-      );
-      newKycId = result.insertId;
-
-      // Add documents if provided
-      if (pan_document) {
-        await db.execute(
-          `INSERT INTO kyc_documents (kyc_record_id, document_type, secure_storage_key, document_status)
-           VALUES (?, 'pan_card', ?, 'pending')`,
-          [newKycId, pan_document]
-        );
-      }
-      if (aadhaar_front_document) {
-        await db.execute(
-          `INSERT INTO kyc_documents (kyc_record_id, document_type, secure_storage_key, document_status)
-           VALUES (?, 'aadhaar_front', ?, 'pending')`,
-          [newKycId, aadhaar_front_document]
-        );
-      }
-      if (aadhaar_back_document) {
-        await db.execute(
-          `INSERT INTO kyc_documents (kyc_record_id, document_type, secure_storage_key, document_status)
-           VALUES (?, 'aadhaar_back', ?, 'pending')`,
-          [newKycId, aadhaar_back_document]
-        );
-      }
-      if (supporting_document) {
-        await db.execute(
-          `INSERT INTO kyc_documents (kyc_record_id, document_type, secure_storage_key, document_status)
-           VALUES (?, 'supporting_doc', ?, 'pending')`,
-          [newKycId, supporting_document]
-        );
-      }
-
-      // Add history record
-      try {
-        await db.execute(
-          `INSERT INTO kyc_history
-            (kyc_record_id, user_id, action, previous_status, new_status, remarks)
-           VALUES (?, ?, 'SUBMITTED', 'not_submitted', 'pending', 'User submitted identity documents after mobile OTP verification')`,
-          [newKycId, userId]
-        );
-      } catch (hErr) {}
-
-    } catch (dbErr) {
-      newKycId = Date.now();
+    if (!draft.pan_number || panSt === 'not_started') {
+      return res.status(400).json({ success: false, message: "Complete Step 1 (PAN Verification) before final submission." });
+    }
+    if (!draft.aadhaar_number || aadhaarSt === 'not_started') {
+      return res.status(400).json({ success: false, message: "Complete Step 2 (Aadhaar Verification) before final submission." });
+    }
+    if (personalSt !== 'verified') {
+      return res.status(400).json({ success: false, message: "Complete Step 3 (Personal Details) before final submission." });
+    }
+    if (!draft.bank_account_masked || bankSt === 'not_started') {
+      return res.status(400).json({ success: false, message: "Complete Step 4 (Bank Account Verification) before final submission." });
     }
 
-    // Synchronize with admin memoryStore so it's instantly visible in the Admin Queue
-    if (adminKycController.memoryStore) {
-      const submissionDate = new Date().toISOString();
-      const newAdminApp = {
-        id: newKycId,
-        user_id: userId,
-        user_name: full_name || user.full_name || "ApnaPay Customer",
-        mobile: user.phone,
-        mobile_verified: true,
-        mobile_verified_at: user.mobile_verified_at || submissionDate,
-        email: user.email,
-        gender: gender || user.gender || "Male",
-        father_name: father_name || "",
-        user_status: "active",
-        date_of_birth: date_of_birth || "1994-08-15",
-        address: address || "42, Highline Tech Park, Sector 44",
-        city: city || "Gurugram",
-        state: state || "Haryana",
-        postal_code: postal_code || "122003",
-        kyc_type: kyc_type,
-        document_type: document_type,
-        provider_reference: providerRef,
-        masked_document_number: aadhaar_number ? `XXXX-XXXX-${String(aadhaar_number).slice(-4)}` : `${String(pan_number).slice(0,3)}****${String(pan_number).slice(-2)}`,
-        submission_date: submissionDate,
-        verification_status: "pending",
-        pan_verification_status: "Pending Check",
-        aadhaar_verification_status: "Pending Verification",
-        verified_at: null,
-        rejection_reason: null,
-        remarks: "Submitted via User KYC Portal after mobile SMS verification.",
-        documents_count: 2,
-        documents: [
-          {
-            id: Date.now() + 1,
-            document_type: "pan_card",
-            label: "PAN Card",
-            document_status: "pending",
-            preview_url: pan_document || "https://images.unsplash.com/photo-1554224155-8d04cb21cd6c?auto=format&fit=crop&w=800&q=80",
-            created_at: submissionDate
-          },
-          {
-            id: Date.now() + 2,
-            document_type: "aadhaar_front",
-            label: "Aadhaar Card (Front)",
-            document_status: "pending",
-            preview_url: aadhaar_front_document || "https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?auto=format&fit=crop&w=800&q=80",
-            created_at: submissionDate
-          }
-        ],
-        history: [
-          {
-            id: Date.now() + 3,
-            action: "SUBMITTED",
-            previous_status: "not_submitted",
-            new_status: "pending",
-            remarks: "Customer submitted identity documents after successful mobile OTP verification.",
-            created_at: submissionDate
-          }
-        ]
-      };
-
-      const existingIdx = adminKycController.memoryStore.applications.findIndex(
-        (a) => Number(a.user_id) === Number(userId)
-      );
-      if (existingIdx >= 0) {
-        adminKycController.memoryStore.applications[existingIdx] = newAdminApp;
-      } else {
-        adminKycController.memoryStore.applications.unshift(newAdminApp);
-      }
+    // Honest status calculation:
+    // ONLY 'verified' if ALL 3 external provider verifications (PAN, Aadhaar, Bank) genuinely succeeded!
+    let finalStatus = 'pending';
+    let remarks = 'KYC application submitted and awaiting authorized provider / compliance review.';
+    if (panSt === 'failed' || aadhaarSt === 'failed' || bankSt === 'failed') {
+      finalStatus = 'failed';
+      remarks = 'KYC submission flagged: One or more third-party provider checks failed.';
+    } else if (panSt === 'verified' && aadhaarSt === 'verified' && bankSt === 'verified') {
+      finalStatus = 'verified';
+      remarks = 'All authorized third-party verifications (PAN, Aadhaar, Bank) succeeded.';
     }
+
+    const appRefId = draft.application_ref_id || `APKYC-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const completionPct = computeCompletionPercentage(draft);
+
+    await db.execute(
+      `UPDATE kyc_records
+       SET application_ref_id = ?,
+           verification_status = ?,
+           provider_reference = COALESCE(pan_provider_ref, aadhaar_provider_ref, bank_provider_ref, ?),
+           kyc_consent_accepted = 1,
+           kyc_consent_at = NOW(),
+           submission_date = NOW(),
+           verified_at = IF(? = 'verified', NOW(), NULL),
+           rejection_reason = NULL,
+           remarks = ?,
+           completion_percentage = ?
+       WHERE id = ?`,
+      [appRefId, finalStatus, appRefId, finalStatus, remarks, completionPct, draft.id]
+    );
+
+    await appendKycHistory({
+      kycRecordId: draft.id,
+      userId,
+      action: 'SUBMITTED',
+      previousStatus: currentStatus,
+      newStatus: finalStatus,
+      remarks
+    });
+
+    NotificationService.notify({
+      userId,
+      title: finalStatus === 'verified' ? 'KYC Verified' : finalStatus === 'failed' ? 'KYC Verification Failed' : 'KYC Application Submitted',
+      message: `${remarks} Application ID: ${appRefId}`,
+      category: 'kyc',
+      type: finalStatus === 'verified' ? 'success' : finalStatus === 'failed' ? 'warning' : 'info'
+    }).catch(() => { });
 
     return res.status(201).json({
       success: true,
-      message: "KYC application submitted successfully! Your application is now queued for compliance verification.",
+      message: finalStatus === 'verified'
+        ? "KYC application verified and Wallet Full KYC unlocked!"
+        : finalStatus === 'failed'
+          ? "KYC submitted with failed verification check(s). Please review and retry."
+          : "KYC application submitted! Status is Pending provider/compliance verification.",
       data: {
-        kyc_record_id: newKycId,
-        application_id: `#KYC-${newKycId}`,
-        verification_status: "pending",
-        provider_reference: providerRef,
-        submitted_at: new Date().toISOString()
+        kyc_record_id: draft.id,
+        application_ref_id: appRefId,
+        application_id: appRefId,
+        verification_status: finalStatus,
+        submission_date: new Date().toISOString(),
+        completion_percentage: completionPct,
+        remarks
       }
     });
-
   } catch (error) {
     console.error("Submit KYC Error:", error.message);
     return res.status(500).json({
@@ -1032,7 +962,8 @@ exports.submitKyc = async (req, res) => {
 // ======================================
 exports.addKycDocument = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
     const { document_type, document_image } = req.body;
 
     if (!document_type || String(document_type).trim() === "") {
@@ -1042,9 +973,30 @@ exports.addKycDocument = async (req, res) => {
       });
     }
 
+    const cleanDocType = document_type.trim();
+    const record = await ensureDraftKycRecord(userId);
+    let insertedId = Date.now();
+    try {
+      const [ins] = await db.execute(
+        `INSERT INTO kyc_documents (kyc_record_id, user_id, document_type, secure_storage_key, document_status)
+         VALUES (?, ?, ?, ?, 'pending')`,
+        [record.id, userId, cleanDocType, document_image || null]
+      );
+      if (ins?.insertId) insertedId = ins.insertId;
+      await appendKycHistory({
+        kycRecordId: record.id,
+        userId,
+        action: "DOCUMENT_UPLOADED",
+        previousStatus: record.verification_status || "in_progress",
+        newStatus: record.verification_status || "in_progress",
+        remarks: `Uploaded ${cleanDocType}`
+      });
+    } catch (_) {}
+
     const docObj = {
-      id: Date.now(),
-      document_type: document_type.trim(),
+      id: insertedId,
+      kyc_record_id: record.id,
+      document_type: cleanDocType,
       secure_storage_key: document_image || "",
       document_status: "pending",
       created_at: new Date().toISOString()
@@ -1075,12 +1027,24 @@ exports.addKycDocument = async (req, res) => {
 // ======================================
 exports.getKycDocuments = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
-    const local = kycMemoryStore.documents.get(userId) || [];
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
+    let docs = [];
+    try {
+      await ensureUnifiedKycSchema();
+      const [rows] = await db.execute(
+        `SELECT id, kyc_record_id, document_type, secure_storage_key, document_status, created_at
+         FROM kyc_documents WHERE user_id = ? ORDER BY id DESC`,
+        [userId]
+      );
+      docs = rows || [];
+    } catch (_) {
+      docs = kycMemoryStore.documents.get(userId) || [];
+    }
     return res.status(200).json({
       success: true,
-      total: local.length,
-      documents: local
+      total: docs.length,
+      documents: docs
     });
   } catch (error) {
     console.error("Get KYC Documents Error:", error.message);
@@ -1097,8 +1061,16 @@ exports.getKycDocuments = async (req, res) => {
 // ======================================
 exports.deleteKycDocument = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
     const documentId = Number(req.params.id);
+
+    try {
+      await db.execute(
+        `DELETE FROM kyc_documents WHERE id = ? AND user_id = ? AND LOWER(document_status) = 'pending'`,
+        [documentId, userId]
+      );
+    } catch (_) {}
 
     const local = kycMemoryStore.documents.get(userId) || [];
     const filtered = local.filter(d => d.id !== documentId);
@@ -1123,11 +1095,14 @@ exports.deleteKycDocument = async (req, res) => {
 // ==========================================================================
 exports.initiatePanVerification = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
-    const user = await getUserRecord(userId);
-    const { panNumber, fullName, dateOfBirth } = req.body;
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
+    const { panNumber, fullName, dateOfBirth, consent = true } = req.body;
 
-    // Validate PAN Format
+    if (consent === false || consent === 'false') {
+      return res.status(400).json({ success: false, message: 'User consent is required for PAN verification.' });
+    }
+
     if (!panNumber || typeof panNumber !== 'string') {
       return res.status(400).json({ success: false, message: 'PAN Card Number is required.' });
     }
@@ -1140,12 +1115,10 @@ exports.initiatePanVerification = async (req, res) => {
       });
     }
 
-    // Validate Full Name
     if (!fullName || typeof fullName !== 'string' || fullName.trim().length < 2) {
       return res.status(400).json({ success: false, message: 'Full Name as per PAN Card is required.' });
     }
 
-    // Validate Date of Birth
     if (!dateOfBirth) {
       return res.status(400).json({ success: false, message: 'Date of Birth is required.' });
     }
@@ -1153,85 +1126,116 @@ exports.initiatePanVerification = async (req, res) => {
     if (isNaN(dobDate.getTime())) {
       return res.status(400).json({ success: false, message: 'Please provide a valid Date of Birth (YYYY-MM-DD).' });
     }
-    const ageDiff = Date.now() - dobDate.getTime();
-    const age = new Date(ageDiff).getUTCFullYear() - 1970;
+    const age = new Date(Date.now() - dobDate.getTime()).getUTCFullYear() - 1970;
     if (age < 18) {
       return res.status(400).json({ success: false, message: 'Applicant must be at least 18 years old to complete KYC.' });
     }
 
-    // Mask PAN for safe storage & preview
-    const maskedPan = `${cleanPan.slice(0, 5)}****${cleanPan.slice(-1)}`;
-    const maskedPhone = maskPhone(user.phone).masked;
+    const record = await ensureDraftKycRecord(userId);
+    const maskedPan = maskPan(cleanPan);
+    const encryptedPan = encryptSensitive(cleanPan);
 
-    // Generate secure 6-digit OTP
-    const rawOtp = crypto.randomInt(100000, 1000000).toString();
-    const otpHash = crypto.createHash('sha256').update(rawOtp).digest('hex');
-    const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes
+    const providerResult = await zuelpayService.verifyPan({ pan: cleanPan });
 
-    // Store in DB or memory
-    try {
-      await db.execute(
-        `INSERT INTO otp_verifications (user_id, phone, otp_hash, purpose, expires_at, attempts)
-         VALUES (?, ?, ?, 'kyc_pan_verification', ?, 0)`,
-        [userId, user.phone, otpHash, expiresAt]
-      );
-    } catch (_) {}
+    let panStatus = 'failed';
+    let providerMessage = providerResult.message || 'PAN verification response received.';
+    let providerRef = null;
 
-    // Store in memory session
-    kycMemoryStore.panSessions.set(userId, {
-      panNumber: cleanPan,
-      maskedPan,
-      fullName: fullName.trim(),
-      dateOfBirth,
-      otpHash,
-      rawOtp,
-      expiresAt: expiresAt.getTime(),
-      attempts: 0,
-      lastSentAt: Date.now()
+    if (providerResult.ok) {
+      panStatus = 'verified';
+      providerRef = String(providerResult.data?.reference_id || providerResult.data?.client_id || providerResult.data?.request_id || '');
+      providerMessage = providerResult.message || 'PAN verified via authorized provider.';
+    } else if (isProviderUnavailableCode(providerResult.code)) {
+      panStatus = 'pending';
+      providerMessage = providerResult.message || 'PAN verification provider temporarily unavailable. Saved as Pending.';
+    } else {
+      panStatus = 'failed';
+      providerMessage = providerResult.message || 'PAN verification failed with provider.';
+    }
+
+    const nextOverall = normalizeStatus(record.verification_status) === 'verified' ? 'verified' : (panStatus === 'failed' ? 'failed' : 'in_progress');
+    const completionPct = computeCompletionPercentage({
+      ...record,
+      pan_verification_status: panStatus,
+      pan_number: maskedPan
     });
 
-    // Update or insert pending kyc_record
-    try {
-      const [existing] = await db.execute('SELECT id FROM kyc_records WHERE user_id = ? ORDER BY id DESC LIMIT 1', [userId]);
-      if (existing && existing.length > 0) {
-        await db.execute(
-          `UPDATE kyc_records SET pan_number = ?, pan_name = ?, pan_dob = ?, kyc_step = 2, verification_status = 'in_progress' WHERE id = ?`,
-          [maskedPan, fullName.trim(), dateOfBirth, existing[0].id]
-        );
-      } else {
-        await db.execute(
-          `INSERT INTO kyc_records (user_id, verification_status, pan_number, pan_name, pan_dob, kyc_step)
-           VALUES (?, 'in_progress', ?, ?, ?, 2)`,
-          [userId, maskedPan, fullName.trim(), dateOfBirth]
-        );
-      }
-    } catch (_) {}
+    await db.execute(
+      `UPDATE kyc_records
+       SET pan_number = ?,
+           pan_encrypted = ?,
+           pan_name = ?,
+           pan_dob = ?,
+           pan_verification_status = ?,
+           pan_provider_ref = ?,
+           pan_provider_message = ?,
+           pan_verified_at = ?,
+           verification_status = ?,
+           completion_percentage = ?,
+           kyc_step = GREATEST(IFNULL(kyc_step, 1), 2)
+       WHERE id = ?`,
+      [
+        maskedPan,
+        encryptedPan,
+        fullName.trim(),
+        dateOfBirth,
+        panStatus,
+        providerRef,
+        providerMessage.slice(0, 255),
+        panStatus === 'verified' ? new Date() : null,
+        nextOverall,
+        completionPct,
+        record.id
+      ]
+    );
 
-    // Dispatch OTP via Nodemailer Email Service for instant reliable delivery
-    let maskedEmail = null;
-    const recipientEmail = user.email || 'gopalper8602@gmail.com';
-    if (recipientEmail) {
-      maskedEmail = emailService.maskEmail(recipientEmail);
-      emailService.sendOtpEmail(recipientEmail, rawOtp, 'kyc_pan_verification').catch((err) => {
-        console.warn('[KYC] Email OTP delivery notice:', err.message);
+    if (dateOfBirth) {
+      try {
+        await db.execute(
+          `INSERT INTO user_profiles (user_id, date_of_birth) VALUES (?, ?) ON DUPLICATE KEY UPDATE date_of_birth = VALUES(date_of_birth)`,
+          [userId, dateOfBirth]
+        );
+      } catch (_) {}
+    }
+
+    await appendKycHistory({
+      kycRecordId: record.id,
+      userId,
+      action: `PAN_${panStatus.toUpperCase()}`,
+      previousStatus: record.pan_verification_status || 'not_started',
+      newStatus: panStatus,
+      remarks: providerMessage
+    });
+
+    if (panStatus === 'failed') {
+      return res.status(400).json({
+        success: false,
+        message: providerMessage,
+        data: {
+          pan_verified: false,
+          pan_masked: maskedPan,
+          verification_status: 'failed',
+          code: providerResult.code || 'PAN_VERIFICATION_FAILED'
+        }
       });
     }
 
     return res.status(200).json({
       success: true,
-      message: maskedEmail 
-        ? `PAN Card details verified. Verification OTP sent to mobile (${maskedPhone}) and email (${maskedEmail}).`
-        : 'PAN Card details verified. Verification OTP dispatched.',
+      message: panStatus === 'verified'
+        ? 'PAN Card verified successfully via authorized provider.'
+        : `PAN saved as Pending (${providerMessage})`,
       data: {
-        masked_phone: maskedPhone,
-        masked_email: maskedEmail,
+        pan_verified: panStatus === 'verified',
         pan_masked: maskedPan,
-        expires_in_seconds: 300,
-        resend_cooldown_seconds: 30,
-        isDemo: true,
-        demoNotice: maskedEmail
-          ? `OTP dispatched to ${maskedEmail} and mobile. Demo sandbox code 123456 also accepted.`
-          : 'Demo Sandbox Active: Real OTP delivery simulated (Use Demo OTP: 123456)'
+        full_name: fullName.trim(),
+        verification_status: panStatus,
+        provider_unavailable: panStatus === 'pending',
+        provider_code: providerResult.code || null,
+        provider_message: providerMessage,
+        provider_name: providerResult.data?.full_name || providerResult.data?.name || null,
+        completion_percentage: completionPct,
+        next_step: 2
       }
     });
   } catch (error) {
@@ -1240,208 +1244,36 @@ exports.initiatePanVerification = async (req, res) => {
   }
 };
 
-// ==========================================================================
-// 11. STEP 2 - VERIFY PAN OTP
-// POST /api/v1/kyc/pan/verify-otp
-// ==========================================================================
 exports.verifyPanOtp = async (req, res) => {
-  try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
-    const { otp } = req.body;
-
-    if (!otp || typeof otp !== 'string' || otp.trim().length !== 6) {
-      return res.status(400).json({ success: false, message: 'Please enter the complete 6-digit OTP code.' });
-    }
-    const cleanOtp = otp.trim();
-
-    const session = kycMemoryStore.panSessions.get(userId);
-    let otpRecord = null;
-    try {
-      const [rows] = await db.execute(
-        `SELECT id, otp_hash, expires_at, attempts
-         FROM otp_verifications
-         WHERE user_id = ? AND purpose = 'kyc_pan_verification' AND verified_at IS NULL
-         ORDER BY id DESC LIMIT 1`,
-        [userId]
-      );
-      if (rows && rows.length > 0) otpRecord = rows[0];
-    } catch (_) {}
-
-    const now = Date.now();
-    const expiryTime = session?.expiresAt || (otpRecord ? new Date(otpRecord.expires_at).getTime() : 0);
-    const attempts = session?.attempts || otpRecord?.attempts || 0;
-
-    if (expiryTime && now > expiryTime) {
-      return res.status(400).json({ success: false, message: 'OTP has expired. Please click "Resend OTP" to request a new code.' });
-    }
-
-    if (attempts >= 5) {
-      return res.status(400).json({ success: false, message: 'Maximum verification attempts exceeded. Please request a new OTP.' });
-    }
-
-    // Verify hash or standard demo sandbox code '123456'
-    const inputHash = crypto.createHash('sha256').update(cleanOtp).digest('hex');
-    const expectedHash = session?.otpHash || otpRecord?.otp_hash;
-    const isSandboxCode = cleanOtp === '123456';
-    const isValid = (expectedHash && inputHash === expectedHash) || isSandboxCode;
-
-    if (!isValid) {
-      const newAttempts = attempts + 1;
-      if (session) session.attempts = newAttempts;
-      if (otpRecord) {
-        try {
-          await db.execute('UPDATE otp_verifications SET attempts = ? WHERE id = ?', [newAttempts, otpRecord.id]);
-        } catch (_) {}
-      }
-      return res.status(400).json({
-        success: false,
-        message: `Invalid OTP code entered. ${Math.max(0, 5 - newAttempts)} attempts remaining.`
-      });
-    }
-
-    // Mark OTP verified in DB
-    if (otpRecord) {
-      try {
-        await db.execute('UPDATE otp_verifications SET verified_at = NOW() WHERE id = ?', [otpRecord.id]);
-      } catch (_) {}
-    }
-
-    // Update kyc_records
-    const maskedPan = session?.maskedPan || 'ABCDE****F';
-    const fullName = session?.fullName || '';
-    const dob = session?.dateOfBirth || null;
-
-    try {
-      const [existing] = await db.execute('SELECT id FROM kyc_records WHERE user_id = ? ORDER BY id DESC LIMIT 1', [userId]);
-      if (existing && existing.length > 0) {
-        await db.execute(
-          `UPDATE kyc_records
-           SET pan_verification_status = 'Verified', pan_verified_at = NOW(), kyc_step = 2, verification_status = 'in_progress'
-           WHERE id = ?`,
-          [existing[0].id]
-        );
-      } else {
-        await db.execute(
-          `INSERT INTO kyc_records (user_id, verification_status, pan_number, pan_name, pan_dob, pan_verification_status, pan_verified_at, kyc_step)
-           VALUES (?, 'in_progress', ?, ?, ?, 'Verified', NOW(), 2)`,
-          [userId, maskedPan, fullName, dob]
-        );
-      }
-
-      // Also update user profile DOB & full_name
-      if (dob) {
-        await db.execute(
-          `INSERT INTO user_profiles (user_id, date_of_birth) VALUES (?, ?) ON DUPLICATE KEY UPDATE date_of_birth = VALUES(date_of_birth)`,
-          [userId, dob]
-        );
-      }
-    } catch (_) {}
-
-    return res.status(200).json({
-      success: true,
-      message: 'PAN Card verified successfully! Step 1 complete. Proceed to Step 2 (Aadhaar Verification).',
-      data: {
-        pan_verified: true,
-        pan_number: maskedPan,
-        full_name: fullName,
-        next_step: 2
-      }
-    });
-  } catch (error) {
-    console.error('Verify PAN OTP Error:', error.message);
-    return res.status(500).json({ success: false, message: 'Internal server error verifying PAN OTP.' });
-  }
+  const userId = getAuthenticatedUserId(req, res);
+  if (!userId) return;
+  return res.status(400).json({
+    success: false,
+    message: 'PAN verification uses live provider API at POST /api/v1/kyc/pan/verify. Offline OTP codes are disabled.'
+  });
 };
 
-// ==========================================================================
-// 12. STEP 2 RESEND PAN OTP
-// POST /api/v1/kyc/pan/resend-otp
-// ==========================================================================
 exports.resendPanOtp = async (req, res) => {
-  try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
-    const user = await getUserRecord(userId);
-    const session = kycMemoryStore.panSessions.get(userId);
-
-    const now = Date.now();
-    if (session && session.lastSentAt && (now - session.lastSentAt) < 30000) {
-      const wait = Math.ceil((30000 - (now - session.lastSentAt)) / 1000);
-      return res.status(429).json({ success: false, message: `Please wait ${wait} seconds before requesting a new OTP.` });
-    }
-
-    const rawOtp = crypto.randomInt(100000, 1000000).toString();
-    const otpHash = crypto.createHash('sha256').update(rawOtp).digest('hex');
-    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
-
-    try {
-      await db.execute(
-        `INSERT INTO otp_verifications (user_id, phone, otp_hash, purpose, expires_at, attempts)
-         VALUES (?, ?, ?, 'kyc_pan_verification', ?, 0)`,
-        [userId, user.phone, otpHash, expiresAt]
-      );
-    } catch (_) {}
-
-    if (session) {
-      session.otpHash = otpHash;
-      session.rawOtp = rawOtp;
-      session.expiresAt = expiresAt.getTime();
-      session.attempts = 0;
-      session.lastSentAt = now;
-    }
-
-    // Dispatch OTP via Nodemailer
-    let maskedEmail = null;
-    const recipientEmail = user.email || 'gopalper8602@gmail.com';
-    if (recipientEmail) {
-      maskedEmail = emailService.maskEmail(recipientEmail);
-      emailService.sendOtpEmail(recipientEmail, rawOtp, 'kyc_pan_verification').catch((err) => {
-        console.warn('[KYC] Email resend notice:', err.message);
-      });
-    }
-
-    return res.status(200).json({
-      success: true,
-      message: maskedEmail
-        ? `New PAN verification code sent to mobile and email (${maskedEmail}).`
-        : 'New PAN verification code dispatched successfully.',
-      data: {
-        expires_in_seconds: 300,
-        resend_cooldown_seconds: 30,
-        masked_email: maskedEmail,
-        isDemo: true
-      }
-    });
-  } catch (error) {
-    return res.status(500).json({ success: false, message: 'Failed to resend PAN OTP.' });
-  }
+  const userId = getAuthenticatedUserId(req, res);
+  if (!userId) return;
+  return res.status(400).json({
+    success: false,
+    message: 'PAN verification uses live provider API at POST /api/v1/kyc/pan/verify.'
+  });
 };
 
-// ==========================================================================
-// 13. STEP 3 - INITIATE AADHAAR VERIFICATION
 // POST /api/v1/kyc/aadhaar/verify
 // ==========================================================================
 exports.initiateAadhaarVerification = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
-    const user = await getUserRecord(userId);
-    const { aadhaarNumber } = req.body;
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
+    const { aadhaarNumber, consent } = req.body;
 
-    // Check PAN verification first (Enforce sequential steps)
-    let panVerified = false;
-    try {
-      const [records] = await db.execute(
-        `SELECT pan_verification_status FROM kyc_records WHERE user_id = ? ORDER BY id DESC LIMIT 1`,
-        [userId]
-      );
-      if (records && records.length > 0 && records[0].pan_verification_status === 'Verified') {
-        panVerified = true;
-      }
-    } catch (_) {}
-
-    if (!panVerified) {
+    if (!(consent === true || consent === 'true' || consent === 1)) {
       return res.status(400).json({
         success: false,
-        message: 'Sequential Verification Enforced: Please complete Step 1 & 2 (PAN Card Verification) before initiating Aadhaar verification.'
+        message: 'Explicit UIDAI Aadhaar consent must be accepted before initiating OTP verification.'
       });
     }
 
@@ -1457,165 +1289,243 @@ exports.initiateAadhaarVerification = async (req, res) => {
       });
     }
 
-    // Mask Aadhaar: e.g. XXXX-XXXX-1234
-    const maskedAadhaar = `XXXX-XXXX-${cleanAadhaar.slice(-4)}`;
-    const maskedPhone = maskPhone(user.phone).masked;
+    const existingSession = kycMemoryStore.aadhaarSessions.get(userId);
+    const now = Date.now();
+    if (existingSession && existingSession.lastSentAt && (now - existingSession.lastSentAt) < 30000) {
+      const wait = Math.ceil((30000 - (now - existingSession.lastSentAt)) / 1000);
+      return res.status(429).json({
+        success: false,
+        message: `Please wait ${wait} seconds before requesting another Aadhaar OTP.`
+      });
+    }
 
-    // Generate secure 6-digit Aadhaar OTP
-    const rawOtp = crypto.randomInt(100000, 1000000).toString();
-    const otpHash = crypto.createHash('sha256').update(rawOtp).digest('hex');
-    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+    const record = await ensureDraftKycRecord(userId);
+    const maskedAadhaar = maskAadhaar(cleanAadhaar);
+    const encryptedAadhaar = encryptSensitive(cleanAadhaar);
 
-    try {
-      await db.execute(
-        `INSERT INTO otp_verifications (user_id, phone, otp_hash, purpose, expires_at, attempts)
-         VALUES (?, ?, ?, 'kyc_aadhaar_verification', ?, 0)`,
-        [userId, user.phone, otpHash, expiresAt]
-      );
-    } catch (_) {}
+    const providerResult = await zuelpayService.generateAadhaarOtp({ aadhaarNumber: cleanAadhaar });
 
+    let aadhaarStatus = 'pending';
+    let clientId = '';
+    let providerMessage = providerResult.message || 'Aadhaar OTP request processed.';
+
+    if (providerResult.ok) {
+      clientId = String(providerResult.data?.client_id || providerResult.data?.clientId || providerResult.data?.reference_id || '');
+      aadhaarStatus = 'pending';
+      providerMessage = providerResult.message || 'Aadhaar OTP generated via authorized UIDAI provider.';
+    } else if (isProviderUnavailableCode(providerResult.code)) {
+      aadhaarStatus = 'pending';
+      providerMessage = providerResult.message || 'Aadhaar verification provider unavailable. Status saved as Pending.';
+    } else {
+      aadhaarStatus = 'failed';
+      providerMessage = providerResult.message || 'Unable to generate Aadhaar OTP.';
+    }
+
+    const expiresAt = now + 10 * 60 * 1000;
     kycMemoryStore.aadhaarSessions.set(userId, {
-      aadhaarNumber: cleanAadhaar,
+      aadhaarEncrypted: encryptedAadhaar,
       maskedAadhaar,
-      otpHash,
-      rawOtp,
-      expiresAt: expiresAt.getTime(),
+      clientId,
+      expiresAt,
       attempts: 0,
-      lastSentAt: Date.now()
+      lastSentAt: now
     });
 
-    try {
-      await db.execute(
-        `UPDATE kyc_records SET aadhaar_number = ?, kyc_step = 4 WHERE user_id = ? ORDER BY id DESC LIMIT 1`,
-        [maskedAadhaar, userId]
-      );
-    } catch (_) {}
+    await db.execute(
+      `UPDATE kyc_records
+       SET aadhaar_number = ?,
+           aadhaar_encrypted = ?,
+           aadhaar_client_id = ?,
+           aadhaar_consent_accepted = 1,
+           aadhaar_consent_at = NOW(),
+           aadhaar_verification_status = ?,
+           aadhaar_provider_message = ?,
+           verification_status = IF(verification_status = 'verified', 'verified', 'in_progress'),
+           kyc_step = GREATEST(IFNULL(kyc_step, 1), 2)
+       WHERE id = ?`,
+      [maskedAadhaar, encryptedAadhaar, clientId || null, aadhaarStatus, providerMessage.slice(0, 255), record.id]
+    );
 
-    // Dispatch OTP via Nodemailer Email Service if configured
-    let maskedEmail = null;
-    const recipientEmail = user.email || 'gopalper8602@gmail.com';
-    if (recipientEmail) {
-      maskedEmail = emailService.maskEmail(recipientEmail);
-      emailService.sendOtpEmail(recipientEmail, rawOtp, 'kyc_aadhaar_verification').catch((err) => {
-        console.warn('[KYC] Email Aadhaar OTP delivery notice:', err.message);
+    await appendKycHistory({
+      kycRecordId: record.id,
+      userId,
+      action: providerResult.ok ? 'AADHAAR_OTP_SENT' : `AADHAAR_${aadhaarStatus.toUpperCase()}`,
+      previousStatus: record.aadhaar_verification_status || 'not_started',
+      newStatus: aadhaarStatus,
+      remarks: providerMessage
+    });
+
+    if (aadhaarStatus === 'failed') {
+      return res.status(400).json({
+        success: false,
+        message: providerMessage,
+        data: {
+          aadhaar_masked: maskedAadhaar,
+          verification_status: 'failed',
+          code: providerResult.code || 'AADHAAR_OTP_FAILED'
+        }
       });
     }
 
     return res.status(200).json({
       success: true,
-      message: maskedEmail
-        ? `Aadhaar validated. Verification OTP sent to mobile (${maskedPhone}) and email (${maskedEmail}).`
-        : 'Aadhaar number validated. UIDAI verification OTP sent to registered mobile.',
+      message: providerResult.ok
+        ? 'UIDAI verification OTP sent to your Aadhaar-linked mobile number.'
+        : `Aadhaar verification saved as Pending (${providerMessage})`,
       data: {
-        masked_phone: maskedPhone,
-        masked_email: maskedEmail,
         aadhaar_masked: maskedAadhaar,
-        expires_in_seconds: 300,
-        resend_cooldown_seconds: 30,
-        isDemo: true,
-        demoNotice: maskedEmail
-          ? `UIDAI OTP dispatched to ${maskedEmail} and mobile. Demo code 123456 also accepted.`
-          : 'Demo Sandbox Active: UIDAI OTP delivery simulated (Use Demo OTP: 123456)'
+        client_id: clientId || null,
+        otp_dispatched: Boolean(providerResult.ok),
+        verification_status: 'pending',
+        provider_unavailable: !providerResult.ok,
+        provider_code: providerResult.code || null,
+        provider_message: providerMessage,
+        expires_in_seconds: 600,
+        resend_cooldown_seconds: 30
       }
     });
   } catch (error) {
     console.error('Initiate Aadhaar Verification Error:', error.message);
-    return res.status(500).json({ success: false, message: 'Internal server error validating Aadhaar.' });
+    return res.status(500).json({ success: false, message: 'Internal server error initiating Aadhaar verification.' });
   }
 };
 
-// ==========================================================================
-// 14. STEP 4 - VERIFY AADHAAR OTP & PROCEED TO STEP 3 DETAILS
 // POST /api/v1/kyc/aadhaar/verify-otp
 // ==========================================================================
 exports.verifyAadhaarOtp = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
-    const { otp } = req.body;
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
+    const { otp, clientId: bodyClientId } = req.body;
 
-    if (!otp || typeof otp !== 'string' || otp.trim().length !== 6) {
-      return res.status(400).json({ success: false, message: 'Please enter the complete 6-digit Aadhaar OTP code.' });
+    if (!otp || typeof otp !== 'string' || !/^\d{6}$/.test(otp.trim())) {
+      return res.status(400).json({ success: false, message: 'Please enter a valid 6-digit numeric Aadhaar OTP code.' });
     }
     const cleanOtp = otp.trim();
 
+    const record = await ensureDraftKycRecord(userId);
     const session = kycMemoryStore.aadhaarSessions.get(userId);
-    let otpRecord = null;
-    try {
-      const [rows] = await db.execute(
-        `SELECT id, otp_hash, expires_at, attempts
-         FROM otp_verifications
-         WHERE user_id = ? AND purpose = 'kyc_aadhaar_verification' AND verified_at IS NULL
-         ORDER BY id DESC LIMIT 1`,
-        [userId]
-      );
-      if (rows && rows.length > 0) otpRecord = rows[0];
-    } catch (_) {}
-
     const now = Date.now();
-    const expiryTime = session?.expiresAt || (otpRecord ? new Date(otpRecord.expires_at).getTime() : 0);
-    const attempts = session?.attempts || otpRecord?.attempts || 0;
 
-    if (expiryTime && now > expiryTime) {
-      return res.status(400).json({ success: false, message: 'Aadhaar OTP has expired. Please click "Resend OTP".' });
+    if (session && session.expiresAt && now > session.expiresAt) {
+      return res.status(400).json({ success: false, message: 'Aadhaar OTP has expired. Please request a new OTP.' });
+    }
+    if (session && session.attempts >= 5) {
+      return res.status(400).json({ success: false, message: 'Maximum OTP attempts exceeded. Please request a new Aadhaar OTP.' });
     }
 
-    if (attempts >= 5) {
-      return res.status(400).json({ success: false, message: 'Maximum attempts exceeded. Please request a new Aadhaar OTP.' });
-    }
+    const clientId = String(bodyClientId || session?.clientId || record.aadhaar_client_id || '').trim();
+    const encryptedAadhaar = session?.aadhaarEncrypted || record.aadhaar_encrypted;
+    const plainAadhaar = decryptSensitive(encryptedAadhaar);
+    const maskedAadhaar = session?.maskedAadhaar || record.aadhaar_number || 'XXXX-XXXX-XXXX';
 
-    const inputHash = crypto.createHash('sha256').update(cleanOtp).digest('hex');
-    const expectedHash = session?.otpHash || otpRecord?.otp_hash;
-    const isSandboxCode = cleanOtp === '123456';
-    const isValid = (expectedHash && inputHash === expectedHash) || isSandboxCode;
-
-    if (!isValid) {
-      const newAttempts = attempts + 1;
-      if (session) session.attempts = newAttempts;
-      if (otpRecord) {
-        try {
-          await db.execute('UPDATE otp_verifications SET attempts = ? WHERE id = ?', [newAttempts, otpRecord.id]);
-        } catch (_) {}
-      }
+    if (!plainAadhaar || !clientId) {
       return res.status(400).json({
         success: false,
-        message: `Invalid Aadhaar OTP entered. ${Math.max(0, 5 - newAttempts)} attempts remaining.`
+        message: 'No active Aadhaar OTP session found. Please generate Aadhaar OTP with consent first.'
       });
     }
 
-    if (otpRecord) {
-      try {
-        await db.execute('UPDATE otp_verifications SET verified_at = NOW() WHERE id = ?', [otpRecord.id]);
-      } catch (_) {}
-    }
+    const providerResult = await zuelpayService.verifyAadhaarOtp({
+      aadhaarNumber: plainAadhaar,
+      clientId,
+      otp: cleanOtp
+    });
 
-    const maskedAadhaar = session?.maskedAadhaar || 'XXXX-XXXX-1234';
+    if (providerResult.ok) {
+      const providerRef = String(providerResult.data?.reference_id || providerResult.data?.client_id || clientId);
+      const msg = providerResult.message || 'Aadhaar verified successfully via authorized UIDAI provider.';
+      const completionPct = computeCompletionPercentage({ ...record, aadhaar_verification_status: 'verified', aadhaar_number: maskedAadhaar });
 
-    // Update kyc_records with verified Aadhaar & advance to Step 3 (Details)
-    try {
       await db.execute(
         `UPDATE kyc_records
-         SET aadhaar_number = ?, aadhaar_verification_status = 'Verified', aadhaar_verified_at = NOW(),
-             kyc_step = 3
-         WHERE user_id = ? ORDER BY id DESC LIMIT 1`,
-        [maskedAadhaar, userId]
+         SET aadhaar_number = ?,
+             aadhaar_verification_status = 'verified',
+             aadhaar_provider_ref = ?,
+             aadhaar_provider_message = ?,
+             aadhaar_verified_at = NOW(),
+             completion_percentage = ?,
+             kyc_step = GREATEST(IFNULL(kyc_step, 2), 3)
+         WHERE id = ?`,
+        [maskedAadhaar, providerRef, msg.slice(0, 255), completionPct, record.id]
       );
 
-      // Set user phone_verified_at if not set
+      kycMemoryStore.aadhaarSessions.delete(userId);
+
+      await appendKycHistory({
+        kycRecordId: record.id,
+        userId,
+        action: 'AADHAAR_VERIFIED',
+        previousStatus: record.aadhaar_verification_status || 'pending',
+        newStatus: 'verified',
+        remarks: msg
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: msg,
+        data: {
+          aadhaar_verified: true,
+          aadhaar_masked: maskedAadhaar,
+          verification_status: 'verified',
+          verified_at: new Date().toISOString(),
+          completion_percentage: completionPct,
+          next_step: 3
+        }
+      });
+    }
+
+    if (isProviderUnavailableCode(providerResult.code)) {
+      const msg = providerResult.message || 'Aadhaar verification provider unavailable.';
       await db.execute(
-        `UPDATE users SET phone_verified_at = IFNULL(phone_verified_at, NOW()) WHERE id = ?`,
-        [userId]
+        `UPDATE kyc_records SET aadhaar_verification_status = 'pending', aadhaar_provider_message = ? WHERE id = ?`,
+        [msg.slice(0, 255), record.id]
       );
-    } catch (_) {}
+      await appendKycHistory({
+        kycRecordId: record.id,
+        userId,
+        action: 'AADHAAR_PENDING',
+        previousStatus: record.aadhaar_verification_status || 'pending',
+        newStatus: 'pending',
+        remarks: msg
+      });
+      return res.status(503).json({
+        success: false,
+        message: msg,
+        data: {
+          aadhaar_verified: false,
+          verification_status: 'pending',
+          provider_unavailable: true,
+          code: providerResult.code
+        }
+      });
+    }
 
-    return res.status(200).json({
-      success: true,
-      message: 'Aadhaar Card verified successfully! Step 2 complete. Please provide your profile & nominee details.',
+    const newAttempts = (session?.attempts || 0) + 1;
+    if (session) session.attempts = newAttempts;
+    const statusAfterAttempt = newAttempts >= 5 ? 'failed' : 'pending';
+    const failMsg = providerResult.message || 'Invalid or rejected Aadhaar OTP.';
+
+    await db.execute(
+      `UPDATE kyc_records SET aadhaar_verification_status = ?, aadhaar_provider_message = ? WHERE id = ?`,
+      [statusAfterAttempt, failMsg.slice(0, 255), record.id]
+    );
+    await appendKycHistory({
+      kycRecordId: record.id,
+      userId,
+      action: statusAfterAttempt === 'failed' ? 'AADHAAR_FAILED' : 'AADHAAR_OTP_REJECTED',
+      previousStatus: record.aadhaar_verification_status || 'pending',
+      newStatus: statusAfterAttempt,
+      remarks: failMsg
+    });
+
+    return res.status(400).json({
+      success: false,
+      message: `${failMsg}${newAttempts < 5 ? ` (${5 - newAttempts} attempts remaining)` : ''}`,
       data: {
-        pan_verified: true,
-        aadhaar_verified: true,
-        aadhaar_number: maskedAadhaar,
-        verified_at: new Date().toISOString(),
-        next_step: 3
+        aadhaar_verified: false,
+        verification_status: statusAfterAttempt,
+        attempts_remaining: Math.max(0, 5 - newAttempts)
       }
     });
   } catch (error) {
@@ -1624,14 +1534,13 @@ exports.verifyAadhaarOtp = async (req, res) => {
   }
 };
 
-// ==========================================================================
-// 15. STEP 4 RESEND AADHAAR OTP
 // POST /api/v1/kyc/aadhaar/resend-otp
 // ==========================================================================
 exports.resendAadhaarOtp = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
-    const user = await getUserRecord(userId);
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
+    const record = await ensureDraftKycRecord(userId);
     const session = kycMemoryStore.aadhaarSessions.get(userId);
 
     const now = Date.now();
@@ -1640,47 +1549,56 @@ exports.resendAadhaarOtp = async (req, res) => {
       return res.status(429).json({ success: false, message: `Please wait ${wait} seconds before requesting a new OTP.` });
     }
 
-    const rawOtp = crypto.randomInt(100000, 1000000).toString();
-    const otpHash = crypto.createHash('sha256').update(rawOtp).digest('hex');
-    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
-
-    try {
-      await db.execute(
-        `INSERT INTO otp_verifications (user_id, phone, otp_hash, purpose, expires_at, attempts)
-         VALUES (?, ?, ?, 'kyc_aadhaar_verification', ?, 0)`,
-        [userId, user.phone, otpHash, expiresAt]
-      );
-    } catch (_) {}
-
-    if (session) {
-      session.otpHash = otpHash;
-      session.rawOtp = rawOtp;
-      session.expiresAt = expiresAt.getTime();
-      session.attempts = 0;
-      session.lastSentAt = now;
+    const encryptedAadhaar = session?.aadhaarEncrypted || record.aadhaar_encrypted;
+    const plainAadhaar = decryptSensitive(encryptedAadhaar);
+    if (!plainAadhaar) {
+      return res.status(400).json({ success: false, message: 'Please submit Aadhaar number with consent first.' });
     }
 
-    // Dispatch OTP via Nodemailer
-    let maskedEmail = null;
-    const recipientEmail = user.email || 'gopalper8602@gmail.com';
-    if (recipientEmail) {
-      maskedEmail = emailService.maskEmail(recipientEmail);
-      emailService.sendOtpEmail(recipientEmail, rawOtp, 'kyc_aadhaar_verification').catch((err) => {
-        console.warn('[KYC] Email Aadhaar OTP resend notice:', err.message);
+    const providerResult = await zuelpayService.generateAadhaarOtp({ aadhaarNumber: plainAadhaar });
+    const maskedAadhaar = session?.maskedAadhaar || record.aadhaar_number || maskAadhaar(plainAadhaar);
+
+    if (providerResult.ok) {
+      const clientId = String(providerResult.data?.client_id || providerResult.data?.clientId || '');
+      kycMemoryStore.aadhaarSessions.set(userId, {
+        aadhaarEncrypted: encryptedAadhaar,
+        maskedAadhaar,
+        clientId,
+        expiresAt: now + 10 * 60 * 1000,
+        attempts: 0,
+        lastSentAt: now
+      });
+      await db.execute(
+        `UPDATE kyc_records SET aadhaar_client_id = ?, aadhaar_verification_status = 'pending', aadhaar_provider_message = ? WHERE id = ?`,
+        [clientId || null, (providerResult.message || 'OTP resent via UIDAI provider.').slice(0, 255), record.id]
+      );
+      return res.status(200).json({
+        success: true,
+        message: 'New Aadhaar OTP dispatched via authorized UIDAI provider.',
+        data: {
+          client_id: clientId || null,
+          aadhaar_masked: maskedAadhaar,
+          expires_in_seconds: 600,
+          resend_cooldown_seconds: 30
+        }
       });
     }
 
-    return res.status(200).json({
-      success: true,
-      message: maskedEmail
-        ? `New UIDAI verification OTP sent to mobile and email (${maskedEmail}).`
-        : 'New UIDAI Aadhaar verification code sent successfully.',
-      data: {
-        expires_in_seconds: 300,
-        resend_cooldown_seconds: 30,
-        masked_email: maskedEmail,
-        isDemo: true
-      }
+    if (isProviderUnavailableCode(providerResult.code)) {
+      return res.status(200).json({
+        success: false,
+        message: providerResult.message || 'Aadhaar verification provider unavailable.',
+        data: {
+          verification_status: 'pending',
+          provider_unavailable: true,
+          code: providerResult.code
+        }
+      });
+    }
+
+    return res.status(400).json({
+      success: false,
+      message: providerResult.message || 'Failed to resend Aadhaar OTP.'
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: 'Failed to resend Aadhaar OTP.' });
@@ -1693,7 +1611,8 @@ exports.resendAadhaarOtp = async (req, res) => {
 // ==========================================================================
 exports.submitKycDetails = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
     const {
       parentRelation = 'Father',
       parentName = '',
@@ -1721,7 +1640,7 @@ exports.submitKycDetails = async (req, res) => {
         isPanVerified = records[0].pan_verification_status === 'Verified';
         isAadhaarVerified = records[0].aadhaar_verification_status === 'Verified';
       }
-    } catch (_) {}
+    } catch (_) { }
 
     if (!isPanVerified || !isAadhaarVerified) {
       return res.status(400).json({
@@ -1752,8 +1671,10 @@ exports.submitKycDetails = async (req, res) => {
 
     const cleanNomineeDob = nomineeDob ? new Date(nomineeDob).toISOString().split('T')[0] : null;
 
-    // Update kyc_records
+    // Update kyc_records with regulatory declarations ONLY (do not forge verified KYC)
     try {
+      const record = await ensureDraftKycRecord(userId);
+      const completionPct = computeCompletionPercentage({ ...record, personal_details_status: 'verified' });
       await db.execute(
         `UPDATE kyc_records
          SET parent_relation = ?,
@@ -1768,10 +1689,10 @@ exports.submitKycDetails = async (req, res) => {
              is_tax_resident_india = ?,
              is_pep = ?,
              otp_ekyc_declaration = ?,
-             verification_status = 'verified',
-             verified_at = NOW(),
-             kyc_step = 4
-         WHERE user_id = ? ORDER BY id DESC LIMIT 1`,
+             personal_details_status = 'verified',
+             completion_percentage = ?,
+             kyc_step = GREATEST(IFNULL(kyc_step, 3), 4)
+         WHERE id = ?`,
         [
           parentRelation,
           parentName.trim(),
@@ -1785,29 +1706,21 @@ exports.submitKycDetails = async (req, res) => {
           isTaxResidentIndia ? 1 : 0,
           isPep ? 1 : 0,
           otpEkycDeclaration ? 1 : 0,
-          userId
+          completionPct,
+          record.id
         ]
       );
-
-      // Ensure wallet entry exists
-      const [walletRows] = await db.execute('SELECT id FROM wallets WHERE user_id = ?', [userId]);
-      if (!walletRows || walletRows.length === 0) {
-        await db.execute(
-          `INSERT INTO wallets (user_id, currency, available_balance, status) VALUES (?, 'INR', 0.00, 'active')`,
-          [userId]
-        );
-      }
     } catch (dbErr) {
       console.warn('[KYC] DB update warning on submitDetails:', dbErr.message);
     }
 
     return res.status(200).json({
       success: true,
-      message: 'KYC Details submitted successfully! Your wallet with ₹1 Lakh limit is ready to use.',
+      message: 'Regulatory and nominee details saved. Complete Bank Account verification and final submission to activate Full KYC.',
       data: {
-        kyc_status: 'verified',
+        kyc_status: 'in_progress',
         next_step: 4,
-        wallet_ready: true,
+        wallet_ready: false,
         current_limit: 100000.00
       }
     });
@@ -1823,7 +1736,8 @@ exports.submitKycDetails = async (req, res) => {
 // ==========================================================================
 exports.upgradeWalletLimit = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
     const { tier = 'HIGHER_LIMITS' } = req.body;
 
     const isHigher = tier === 'HIGHER_LIMITS';
@@ -1841,7 +1755,7 @@ exports.upgradeWalletLimit = async (req, res) => {
          WHERE user_id = ? ORDER BY id DESC LIMIT 1`,
         [walletLimit, yearlyLimit, walletTier, userId]
       );
-    } catch (_) {}
+    } catch (_) { }
 
     // Send notification
     try {
@@ -1855,7 +1769,7 @@ exports.upgradeWalletLimit = async (req, res) => {
         category: 'wallet',
         type: 'success'
       });
-    } catch (_) {}
+    } catch (_) { }
 
     return res.status(200).json({
       success: true,
@@ -1879,11 +1793,12 @@ exports.upgradeWalletLimit = async (req, res) => {
 // ==========================================================================
 exports.resetKycDemo = async (req, res) => {
   try {
-    const userId = req.user?.userId || req.user?.id || FALLBACK_USER_ID;
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
     try {
       await db.execute('DELETE FROM kyc_records WHERE user_id = ?', [userId]);
       await db.execute("DELETE FROM otp_verifications WHERE user_id = ? AND purpose IN ('kyc_pan_verification', 'kyc_aadhaar_verification')", [userId]);
-    } catch (_) {}
+    } catch (_) { }
 
     kycMemoryStore.panSessions.delete(userId);
     kycMemoryStore.aadhaarSessions.delete(userId);
@@ -1894,6 +1809,176 @@ exports.resetKycDemo = async (req, res) => {
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: 'Failed to reset KYC demo state.' });
+  }
+};
+
+// ==========================================================================
+// 19. STEP 4 - VERIFY BANK ACCOUNT (Live ZuelPay / Penny-Drop Verification)
+// POST /api/v1/kyc/bank/verify
+// ==========================================================================
+exports.verifyBankAccountKyc = async (req, res) => {
+  try {
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
+
+    const { accountHolderName, bankName, accountNumber, ifscCode } = req.body;
+    const cleanHolder = String(accountHolderName || '').trim();
+    const cleanBank = String(bankName || '').trim();
+    const cleanAcc = String(accountNumber || '').replace(/\D/g, '');
+    const cleanIfsc = String(ifscCode || '').trim().toUpperCase();
+
+    if (cleanHolder.length < 2) {
+      return res.status(400).json({ success: false, message: 'Account Holder Name is required.' });
+    }
+    if (cleanBank.length < 2) {
+      return res.status(400).json({ success: false, message: 'Bank Name is required.' });
+    }
+    if (cleanAcc.length < 9 || cleanAcc.length > 18) {
+      return res.status(400).json({ success: false, message: 'Account Number must be between 9 and 18 numeric digits.' });
+    }
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(cleanIfsc)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid IFSC format. Expected 11 characters (e.g. HDFC0001234).'
+      });
+    }
+
+    const record = await ensureDraftKycRecord(userId);
+    const maskedAcc = maskBankAccount(cleanAcc);
+    const encryptedAcc = encryptSensitive(cleanAcc);
+
+    const providerResult = await zuelpayService.verifyBankAccount({
+      accountNumber: cleanAcc,
+      ifsc: cleanIfsc
+    });
+
+    let bankStatus = 'failed';
+    let providerMessage = providerResult.message || 'Bank verification response received.';
+    let providerRef = null;
+
+    if (providerResult.ok) {
+      bankStatus = 'verified';
+      providerRef = String(providerResult.data?.reference_id || providerResult.data?.utr || providerResult.data?.client_id || '');
+      providerMessage = providerResult.message || 'Bank account verified via authorized provider.';
+    } else if (isProviderUnavailableCode(providerResult.code)) {
+      bankStatus = 'pending';
+      providerMessage = providerResult.message || 'Bank verification provider temporarily unavailable. Saved as Pending.';
+    } else {
+      bankStatus = 'failed';
+      providerMessage = providerResult.message || 'Bank account verification failed.';
+    }
+
+    const completionPct = computeCompletionPercentage({
+      ...record,
+      bank_verification_status: bankStatus,
+      bank_account_masked: maskedAcc
+    });
+
+    await db.execute(
+      `UPDATE kyc_records
+       SET bank_account_holder = ?,
+           bank_name = ?,
+           bank_account_masked = ?,
+           bank_account_encrypted = ?,
+           bank_ifsc = ?,
+           bank_verification_status = ?,
+           bank_provider_ref = ?,
+           bank_provider_message = ?,
+           bank_verified_at = ?,
+           completion_percentage = ?,
+           verification_status = IF(verification_status = 'verified', 'verified', ?),
+           kyc_step = GREATEST(IFNULL(kyc_step, 1), 5)
+       WHERE id = ?`,
+      [
+        cleanHolder,
+        cleanBank,
+        maskedAcc,
+        encryptedAcc,
+        cleanIfsc,
+        bankStatus,
+        providerRef,
+        providerMessage.slice(0, 255),
+        bankStatus === 'verified' ? new Date() : null,
+        completionPct,
+        bankStatus === 'failed' ? 'failed' : 'in_progress',
+        record.id
+      ]
+    );
+
+    await appendKycHistory({
+      kycRecordId: record.id,
+      userId,
+      action: `BANK_${bankStatus.toUpperCase()}`,
+      previousStatus: record.bank_verification_status || 'not_started',
+      newStatus: bankStatus,
+      remarks: providerMessage
+    });
+
+    if (bankStatus === 'failed') {
+      return res.status(400).json({
+        success: false,
+        message: providerMessage,
+        data: {
+          bank_verified: false,
+          bank_account_masked: maskedAcc,
+          bank_ifsc: cleanIfsc,
+          verification_status: 'failed',
+          code: providerResult.code || 'BANK_VERIFICATION_FAILED'
+        }
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: bankStatus === 'verified'
+        ? 'Bank account verified successfully via authorized provider.'
+        : `Bank account saved as Pending (${providerMessage})`,
+      data: {
+        bank_verified: bankStatus === 'verified',
+        bank_account_holder: cleanHolder,
+        bank_name: cleanBank,
+        bank_account_masked: maskedAcc,
+        bank_ifsc: cleanIfsc,
+        verification_status: bankStatus,
+        provider_unavailable: bankStatus === 'pending',
+        provider_code: providerResult.code || null,
+        provider_message: providerMessage,
+        beneficiary_name: providerResult.data?.full_name || providerResult.data?.account_holder_name || cleanHolder,
+        completion_percentage: completionPct,
+        next_step: 5
+      }
+    });
+  } catch (error) {
+    console.error('Bank Verification KYC Error:', error.message);
+    return res.status(500).json({ success: false, message: 'Internal server error verifying bank account.' });
+  }
+};
+
+// ==========================================================================
+// 20. FETCH AUTHENTICATED CUSTOMER KYC VERIFICATION HISTORY
+// GET /api/v1/kyc/history
+// ==========================================================================
+exports.getMyKycHistory = async (req, res) => {
+  try {
+    const userId = getAuthenticatedUserId(req, res);
+    if (!userId) return;
+    await ensureUnifiedKycSchema();
+    const [rows] = await db.execute(
+      `SELECT id, kyc_record_id, action, action AS action_type, previous_status, new_status,
+              IF(admin_id IS NULL, 'customer', 'admin') AS actor_type, remarks, created_at
+       FROM kyc_history
+       WHERE user_id = ?
+       ORDER BY id DESC
+       LIMIT 50`,
+      [userId]
+    );
+    return res.status(200).json({
+      success: true,
+      data: { history: rows || [] }
+    });
+  } catch (error) {
+    console.error('Get KYC History Error:', error.message);
+    return res.status(500).json({ success: false, message: 'Failed to load KYC history.' });
   }
 };
 

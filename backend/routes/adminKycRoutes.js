@@ -1,5 +1,9 @@
 const express = require("express");
 const router = express.Router();
+const adminAuthMiddleware = require("../middleware/adminAuthMiddleware");
+
+// Protect all Admin KYC routes with admin authentication
+router.use(adminAuthMiddleware);
 
 const {
   getKycStats,

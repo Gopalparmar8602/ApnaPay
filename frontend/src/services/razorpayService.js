@@ -52,6 +52,16 @@ const razorpayService = {
     return res.data;
   },
 
+  // Digital Land
+  createLandOrder: async (payload) => {
+    const res = await api.post('/land/razorpay/create-order', payload);
+    return res.data;
+  },
+  verifyLandPayment: async (payload) => {
+    const res = await api.post('/land/razorpay/verify', payload);
+    return res.data;
+  },
+
   // Money Transfer (Mobile / UPI)
   createTransferOrder: async (payload) => {
     const res = await api.post('/wallet/transfer/razorpay/create-order', payload);

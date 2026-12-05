@@ -76,6 +76,23 @@ const landService = {
     return response.data;
   },
 
+  // 8b. GET /api/land/live-feed - Real-Time Digital Land Telemetry & Razorpay Live Status
+  getLiveFeed: async () => {
+    const response = await api.get('/land/live-feed');
+    return response.data;
+  },
+
+  // 8c. Razorpay Live Checkout for Digital Land
+  createRazorpayOrder: async (payload) => {
+    const response = await api.post('/land/razorpay/create-order', payload);
+    return response.data;
+  },
+
+  verifyRazorpayOrder: async (payload) => {
+    const response = await api.post('/land/razorpay/verify', payload);
+    return response.data;
+  },
+
   // ==========================================
   // ADMIN DIGITAL LAND WORKFLOW METHODS
   // ==========================================

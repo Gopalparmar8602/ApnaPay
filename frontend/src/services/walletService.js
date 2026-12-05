@@ -69,9 +69,10 @@ const walletService = {
     return response.data;
   },
 
-  transfer: async ({ recipient, amount, note = '', mpin, idempotencyKey }) => {
+  transfer: async ({ recipient, recipientName = null, amount, note = '', mpin, idempotencyKey }) => {
     const response = await api.post('/wallet/transfer', {
       recipient,
+      recipientName,
       amount,
       note,
       mpin,

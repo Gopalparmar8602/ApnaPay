@@ -30,53 +30,6 @@ import MpinModal from '../../components/MpinModal';
 import { CopyIcon } from '../../components/Icons';
 import { POPULAR_INDIAN_BANKS, ALL_INDIAN_BANKS } from '../../data/indianBanks';
 
-// Deterministic 21x21 QR-style SVG matrix generator for Wallet/UPI URI
-const buildQrMatrix = (payload) => {
-  const size = 21;
-  const grid = Array.from({ length: size }, () => Array(size).fill(false));
-
-  const drawFinder = (r0, c0) => {
-    for (let r = 0; r < 7; r++) {
-      for (let c = 0; c < 7; c++) {
-        const isBorder = r === 0 || r === 6 || c === 0 || c === 6;
-        const isInner = r >= 2 && r <= 4 && c >= 2 && c <= 4;
-        grid[r0 + r][c0 + c] = isBorder || isInner;
-      }
-    }
-  };
-
-  drawFinder(0, 0);
-  drawFinder(0, size - 7);
-  drawFinder(size - 7, 0);
-
-  // Timing patterns
-  for (let i = 8; i < size - 8; i++) {
-    grid[6][i] = i % 2 === 0;
-    grid[i][6] = i % 2 === 0;
-  }
-
-  // Deterministic hash from payload
-  let hash = 2166136261;
-  for (let i = 0; i < payload.length; i++) {
-    hash ^= payload.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-
-  for (let r = 0; r < size; r++) {
-    for (let c = 0; c < size; c++) {
-      const inTopLeft = r < 8 && c < 8;
-      const inTopRight = r < 8 && c >= size - 8;
-      const inBottomLeft = r >= size - 8 && c < 8;
-      const inTiming = r === 6 || c === 6;
-      if (inTopLeft || inTopRight || inBottomLeft || inTiming) continue;
-      hash ^= (r * 31 + c * 17) & 0xff;
-      hash = Math.imul(hash, 16777619);
-      grid[r][c] = ((hash >>> 0) % 10) < 5;
-    }
-  }
-  return grid;
-};
-
 const CustomerWalletPage = () => {
   const navigate = useNavigate();
   const location = useLocation();
@@ -138,10 +91,7 @@ const CustomerWalletPage = () => {
   const [transferReceipt, setTransferReceipt] = useState(null);
   const [showTransferDetails, setShowTransferDetails] = useState(false);
 
-  // State: My QR Modal
-  const [showQrModal, setShowQrModal] = useState(false);
-  const [qrRequestAmount, setQrRequestAmount] = useState('');
-  const [qrCopied, setQrCopied] = useState(false);
+  // Wallet My QR now uses unified global MyQrModal via event listener
 
   // Centralized 4-Digit MPIN state
   const [mpinSet, setMpinSet] = useState(false);
@@ -258,7 +208,7 @@ const CustomerWalletPage = () => {
 
   // Lock background page scroll while any wallet modal is open
   useEffect(() => {
-    const anyModalOpen = showAddMoneyModal || showWithdrawModal || showTransferModal || showQrModal || Boolean(selectedLedgerEntry);
+    const anyModalOpen = showAddMoneyModal || showWithdrawModal || showTransferModal || Boolean(selectedLedgerEntry);
     if (anyModalOpen) {
       document.body.style.overflow = 'hidden';
     } else {
@@ -267,7 +217,7 @@ const CustomerWalletPage = () => {
     return () => {
       document.body.style.overflow = '';
     };
-  }, [showAddMoneyModal, showWithdrawModal, showTransferModal, showQrModal, selectedLedgerEntry]);
+  }, [showAddMoneyModal, showWithdrawModal, showTransferModal, selectedLedgerEntry]);
 
   const handleRefreshAll = () => {
     setFeedback(null);
@@ -884,9 +834,7 @@ const CustomerWalletPage = () => {
           {/* Wallet My QR */}
           <button
             onClick={() => {
-              setQrRequestAmount('');
-              setQrCopied(false);
-              setShowQrModal(true);
+              window.dispatchEvent(new CustomEvent('open-my-qr', { detail: { initialSlide: 1 } }));
             }}
             className="auth-button secondary"
             style={{
@@ -2725,189 +2673,6 @@ const CustomerWalletPage = () => {
           </div>
         </div>
       )}
-
-      {/* ============================================================ */}
-      {/* 7. WALLET MY QR MODAL */}
-      {/* ============================================================ */}
-      {showQrModal && (() => {
-        const walletVpa = overview?.walletVpa || `wallet${overview?.walletId || '29'}@apnapay`;
-        const ownerName = overview?.ownerName || 'ApnaPay Wallet User';
-        const amtNum = parseFloat(qrRequestAmount);
-        const upiUri = `upi://pay?pa=${encodeURIComponent(walletVpa)}&pn=${encodeURIComponent(ownerName)}${amtNum > 0 ? `&am=${amtNum}` : ''}&cu=INR&tn=${encodeURIComponent('ApnaPay Wallet')}`;
-        const qrMatrix = buildQrMatrix(upiUri);
-
-        const handleDownloadQr = () => {
-          const svgEl = document.getElementById('apnapay-wallet-qr-svg');
-          if (!svgEl) return;
-          const serializer = new XMLSerializer();
-          const source = serializer.serializeToString(svgEl);
-          const blob = new Blob([source], { type: 'image/svg+xml;charset=utf-8' });
-          const url = URL.createObjectURL(blob);
-          const link = document.createElement('a');
-          link.href = url;
-          link.download = `ApnaPay-Wallet-QR-${overview?.walletId || '29'}.svg`;
-          document.body.appendChild(link);
-          link.click();
-          link.remove();
-          URL.revokeObjectURL(url);
-        };
-
-        return (
-          <div
-            style={{
-              position: 'fixed',
-              inset: 0,
-              background: 'rgba(5, 13, 27, 0.94)',
-              backdropFilter: 'blur(12px)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              zIndex: 99999,
-              padding: '16px'
-            }}
-          >
-            <div
-              className="dashboard-card"
-              style={{
-                width: '100%',
-                maxWidth: '420px',
-                padding: '24px',
-                borderRadius: '22px',
-                textAlign: 'center',
-                maxHeight: '92vh',
-                overflowY: 'auto'
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '14px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <QrCodeIcon size={20} style={{ color: '#00D5FF' }} />
-                  <h3 style={{ fontSize: '16px', fontWeight: '800', color: '#FFFFFF', margin: 0 }}>
-                    My Wallet QR Code
-                  </h3>
-                </div>
-                <button
-                  onClick={() => setShowQrModal(false)}
-                  style={{ background: 'none', border: 'none', color: '#8BA0BD', cursor: 'pointer' }}
-                >
-                  <XIcon size={20} />
-                </button>
-              </div>
-
-              <div style={{ fontSize: '15px', fontWeight: '800', color: '#FFFFFF' }}>{ownerName}</div>
-              <div style={{ fontSize: '12px', color: '#8BA0BD', marginBottom: '14px' }}>
-                Wallet A/C: #WLT-{overview?.walletId || '29'} • Receive directly into Wallet
-              </div>
-
-              {/* Scannable QR Card */}
-              <div
-                style={{
-                  background: '#FFFFFF',
-                  borderRadius: '18px',
-                  padding: '18px',
-                  width: '230px',
-                  margin: '0 auto 14px',
-                  boxShadow: '0 10px 30px rgba(0, 0, 0, 0.5)'
-                }}
-              >
-                <svg
-                  id="apnapay-wallet-qr-svg"
-                  viewBox="0 0 23 23"
-                  width="194"
-                  height="194"
-                  style={{ display: 'block', margin: '0 auto' }}
-                >
-                  <rect width="23" height="23" fill="#FFFFFF" />
-                  {qrMatrix.map((row, r) =>
-                    row.map((cell, c) =>
-                      cell ? (
-                        <rect key={`${r}-${c}`} x={c + 1} y={r + 1} width="1" height="1" fill="#050D1B" />
-                      ) : null
-                    )
-                  )}
-                </svg>
-                <div style={{ marginTop: '8px', fontSize: '11px', fontWeight: '800', color: '#087BFF', letterSpacing: '0.5px' }}>
-                  APNAPAY BHARAT QR {amtNum > 0 ? `• ₹${amtNum.toLocaleString('en-IN')}` : ''}
-                </div>
-              </div>
-
-              {/* VPA Pill */}
-              <div
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '8px',
-                  background: '#071426',
-                  border: '1px solid #17385D',
-                  borderRadius: '10px',
-                  padding: '8px 14px',
-                  marginBottom: '14px'
-                }}
-              >
-                <span style={{ fontSize: '13px', fontWeight: '700', color: '#00D5FF' }}>{walletVpa}</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(walletVpa);
-                    setQrCopied(true);
-                    setTimeout(() => setQrCopied(false), 2000);
-                  }}
-                  style={{ background: 'none', border: 'none', color: qrCopied ? '#10B981' : '#A9BDD7', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '4px', fontSize: '11px', fontWeight: '700' }}
-                >
-                  <CopyIcon size={14} />
-                  <span>{qrCopied ? 'Copied!' : 'Copy'}</span>
-                </button>
-              </div>
-
-              {/* Optional Request Amount */}
-              <div style={{ marginBottom: '16px', textAlign: 'left' }}>
-                <label style={{ display: 'block', fontSize: '11px', fontWeight: '700', color: '#8BA0BD', marginBottom: '5px' }}>
-                  Set Request Amount (Optional ₹)
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  max="100000"
-                  value={qrRequestAmount}
-                  onChange={(e) => setQrRequestAmount(e.target.value)}
-                  placeholder="Leave blank for any amount"
-                  className="auth-input"
-                  style={{ height: '38px', fontSize: '13px' }}
-                />
-              </div>
-
-              <div style={{ display: 'flex', gap: '10px' }}>
-                <button
-                  type="button"
-                  onClick={handleDownloadQr}
-                  className="auth-button primary"
-                  style={{
-                    flex: 1,
-                    height: '40px',
-                    fontSize: '12.5px',
-                    fontWeight: '800',
-                    margin: 0,
-                    background: 'linear-gradient(135deg, #00D5FF 0%, #0077FF 100%)',
-                    color: '#050D1B'
-                  }}
-                >
-                  Download QR
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowQrModal(false);
-                    navigate('/app/qr');
-                  }}
-                  className="auth-button secondary"
-                  style={{ flex: 1, height: '40px', fontSize: '12.5px', fontWeight: '700', margin: 0 }}
-                >
-                  Scan & Pay QR
-                </button>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
 
       {/* ============================================================ */}
       {/* 8. LEDGER ENTRY RECEIPT MODAL */}

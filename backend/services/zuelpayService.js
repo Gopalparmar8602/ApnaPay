@@ -231,6 +231,17 @@ function detectProviderBlockReason(data = {}) {
       message: `ZuelPay IP whitelist required${data?.clinet_ip ? ` (Server IP: ${data.clinet_ip})` : ''}. Add your backend public IP in ZuelPay Developer Settings.`
     };
   }
+  if (
+    lower.includes('not authorized to call') ||
+    lower.includes('not activated') ||
+    lower.includes('service not active') ||
+    (lower.includes('not authorized') && lower.includes('contact us'))
+  ) {
+    return {
+      code: 'ZUELPAY_MODULE_NOT_AUTHORIZED',
+      message: msg || 'This ZuelPay API module is not yet enabled on your merchant account.'
+    };
+  }
   if (lower.includes('checksum') || lower.includes('token') || lower.includes('unauthorized')) {
     return {
       code: 'ZUELPAY_AUTH_FAILED',
